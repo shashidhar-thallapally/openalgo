@@ -33,6 +33,8 @@ export interface ChartReplay {
   speed: number
   /** Arm the pick. The next click on the chart chooses the starting bar. */
   arm(): void
+  /** Begin replay at a given bar without picking one, e.g. from the session open. */
+  startAt(index: number): void
   /** Leave replay, or cancel the pick, restoring the full series. */
   exit(): void
   play(): void
@@ -180,6 +182,15 @@ export function useChartReplay(widget: Widget | null): ChartReplay {
     setMode('picking')
   }, [widget])
 
+  const startAt = useCallback(
+    (index: number) => {
+      if (!widget) return
+      setMode('off')
+      begin(Math.max(1, index))
+    },
+    [widget, begin]
+  )
+
   const exit = useCallback(() => {
     setMode('off')
     teardown()
@@ -232,6 +243,7 @@ export function useChartReplay(widget: Widget | null): ChartReplay {
     pickIndex,
     speed,
     arm,
+    startAt,
     exit,
     play,
     pause,

@@ -7,7 +7,9 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from services.premium_archive_service import IST, combined_history, search_contracts, _read_files
+from services.premium_archive_service import (
+    IST, ArchiveMissing, combined_history, day_history, list_expiries, list_strikes, search_contracts, _read_files,
+)
 
 
 class PremiumArchiveTests(unittest.TestCase):
@@ -55,6 +57,65 @@ class PremiumArchiveTests(unittest.TestCase):
             combined_history('../../secret', 'NIFTY23NOV2625800PE', '5m', self.start, self.start + 600)
         with self.assertRaises(ValueError):
             self.history('1s')
+
+
+class HistoricalDayTests(unittest.TestCase):
+    """A past trading day for NIFTY and SENSEX, from HISTORICAL_DATA_DIR."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        env = {"HISTORICAL_DATA_DIR": self.temp.name}
+        self.env = patch.dict(os.environ, env)
+        self.env.start()
+        os.environ.pop("PREMIUM_OPTIONS_ARCHIVE", None)
+        self.start = int(datetime(2026, 12, 4, 9, 15, tzinfo=IST).timestamp())
+        base = Path(self.temp.name)
+        # SENSEX weekly expiry 2026-12-10 uses the 26D10 file prefix.
+        folder = base / 'SENSEX_Historical' / 'Options' / '2026-12-10'
+        folder.mkdir(parents=True)
+        for strike in (83600, 83700):
+            for kind in ('CE', 'PE'):
+                name = f'SENSEX26D10{strike}{kind}_2026-12-04_2026-12-04_5S.csv.gz'
+                with gzip.open(folder / name, 'wt', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['timestamp', 'open', 'high', 'low', 'close', 'volume', 'open_interest'])
+                    for offset in (0, 5, 60):
+                        writer.writerow([self.start + offset, 100, 101, 99, 100, 10, 1])
+        (folder / 'SENSEX26D1083800CE_2026-12-04_2026-12-04_5S.empty').write_text('')
+        spot = base / 'SENSEX_Historical' / 'Spot'
+        spot.mkdir()
+        with gzip.open(spot / 'SENSEX-INDEX_2026-12-04_2026-12-04_5S.csv.gz', 'wt', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+            writer.writerow([self.start, 83680.5, 83690, 83670, 83685, 1])
+
+    def tearDown(self):
+        self.env.stop()
+        _read_files.cache_clear()
+        self.temp.cleanup()
+
+    def test_expiry_is_picked_from_the_day_and_flags_missing_data(self):
+        rows = list_expiries('SENSEX', '2026-12-04')
+        self.assertEqual(rows, [{'expiry': '2026-12-10', 'has_data': True}])
+        self.assertEqual(list_expiries('SENSEX', '2026-12-11'), [])
+
+    def test_strikes_skip_empty_placeholders_and_report_the_open(self):
+        found = list_strikes('SENSEX', '2026-12-10', '2026-12-04')
+        self.assertEqual(found['both'], [83600, 83700])
+        self.assertEqual(found['spot'], 83680.5)
+
+    def test_day_history_builds_a_strangle(self):
+        result = day_history('SENSEX', '2026-12-04', '2026-12-10', 83600, 83700, '1m')
+        self.assertEqual(result['index'], 'SENSEX')
+        self.assertEqual(result['bars'][0]['open'], 200)
+        self.assertEqual(result['bars'][0]['time'], self.start)
+
+    def test_missing_strike_names_the_nearest_ones(self):
+        with self.assertRaises(ArchiveMissing) as caught:
+            day_history('SENSEX', '2026-12-04', '2026-12-10', 90000, 83700, '1m')
+        self.assertEqual(caught.exception.nearest, {'CE': [83700, 83600]})
+        with self.assertRaises(ValueError):
+            day_history('BANKNIFTY', '2026-12-04', '2026-12-10', 1, 1, '1m')
 
 
 if __name__ == '__main__':

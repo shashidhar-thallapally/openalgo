@@ -82,6 +82,17 @@ chart alone; the restore icon or Escape returns to the grid.
 
 ## Price and recording contract
 
+### Historical mode
+
+Use the **Live | Historical** switch at the top of the page. In Historical mode
+pick the trading day, then the CE and PE strikes (tick "Same strike for both"
+for a straddle, clear it for a strangle). The expiry on or after that day is
+chosen automatically and can be overridden. The index comes from the NIFTY /
+SENSEX workspace selector. Press **Replay** to play the session from 09:15 with
+the transport bar under the chart. Data is read from `HISTORICAL_DATA_DIR`
+(folders `NIFTY_Historical` and `SENSEX_Historical`). Missing data lists the
+nearest strikes on disk. Historical mode never places orders.
+
 ### Expired NIFTY contracts
 
 In **Strikes**, set **Archived NIFTY expiry** before searching for the CE and PE.

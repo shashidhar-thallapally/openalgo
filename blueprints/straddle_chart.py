@@ -23,10 +23,72 @@ def premium_archive_search():
     from services.premium_archive_service import search_contracts
     try:
         rows = search_contracts(request.args.get("query", ""), request.args.get("expiry") or None,
-                                min(100, max(1, int(request.args.get("limit", 50)))))
+                                min(100, max(1, int(request.args.get("limit", 50)))),
+                                request.args.get("index", "NIFTY"))
         return jsonify({"status": "success", "data": rows})
     except ValueError as error:
         return jsonify({"status": "error", "message": str(error)}), 400
+
+
+def _archive_error(error):
+    if isinstance(error, FileNotFoundError):
+        body = {"status": "error", "message": str(error)}
+        nearest = getattr(error, "nearest", None)
+        if nearest:
+            body["nearest"] = nearest
+        return jsonify(body), 404
+    return jsonify({"status": "error", "message": str(error)}), 400
+
+
+@straddle_bp.route("/straddle/api/archive/expiries")
+@check_session_validity
+def premium_archive_expiries():
+    """Expiries on or after a trading day; the first one is the week's own expiry."""
+    from services.premium_archive_service import check_index, list_expiries
+    try:
+        index = check_index(request.args.get("index", "NIFTY"))
+        rows = list_expiries(index, request.args.get("day", ""))
+        return jsonify({"status": "success", "data": rows})
+    except ValueError as error:
+        return _archive_error(error)
+    except Exception:
+        logger.exception("Unable to list archive expiries")
+        return jsonify({"status": "error", "message": "Unable to read the local options archive"}), 500
+
+
+@straddle_bp.route("/straddle/api/archive/strikes")
+@check_session_validity
+def premium_archive_strikes():
+    from services.premium_archive_service import check_index, list_strikes
+    try:
+        index = check_index(request.args.get("index", "NIFTY"))
+        data = list_strikes(index, request.args.get("expiry", ""), request.args.get("day", ""))
+        return jsonify({"status": "success", "data": data})
+    except ValueError as error:
+        return _archive_error(error)
+    except Exception:
+        logger.exception("Unable to list archive strikes")
+        return jsonify({"status": "error", "message": "Unable to read the local options archive"}), 500
+
+
+@straddle_bp.route("/straddle/api/archive/day", methods=["POST"])
+@check_session_validity
+def premium_archive_day():
+    """Combined CE + PE premium for one past trading day."""
+    from services.premium_archive_service import check_index, day_history
+    data = request.get_json(silent=True) or {}
+    try:
+        result = day_history(check_index(str(data.get("index", "NIFTY"))), str(data["day"]),
+                             str(data["expiry"]), data["ce_strike"], data["pe_strike"],
+                             str(data.get("interval", "1m")))
+        return jsonify({"status": "success", "data": result})
+    except (FileNotFoundError, ValueError) as error:
+        return _archive_error(error)
+    except (KeyError, TypeError):
+        return jsonify({"status": "error", "message": "Choose a day, expiry and both strikes"}), 400
+    except Exception:
+        logger.exception("Unable to read combined premium archive day")
+        return jsonify({"status": "error", "message": "Unable to read the local options archive"}), 500
 
 
 @straddle_bp.route("/straddle/api/archive/history", methods=["POST"])

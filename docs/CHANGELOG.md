@@ -6,6 +6,27 @@ Each release adds a stanza here summarising what changed and who contributed.
 The full notes for a release, with commit SHAs and the reasoning behind each
 fix, live in [docs/releases](releases/).
 
+## [Unreleased]
+
+### Combined Premium: Historical mode
+
+- A Live | Historical switch at the top of Combined Premium. Live is unchanged.
+- Historical reads past sessions from the local five-second options archive for
+  NIFTY and SENSEX and draws the combined CE + PE premium. Choose the day, the
+  index and the CE and PE strikes (they can differ, for a strangle); the week's
+  expiry is picked for you and can be changed.
+- Replay walks the chosen day candle by candle from the 09:15 open, with play,
+  pause, step and speed.
+- When a strike or day has no data, the page says so and offers the nearest
+  strikes that exist.
+- New setting `HISTORICAL_DATA_DIR` in `.env` (default
+  `D:\Trading\Historical Data`). Existing `PREMIUM_OPTIONS_ARCHIVE` still
+  overrides the NIFTY options folder. No migration is needed; restart the app
+  to load the new routes.
+- Not modelled: Historical mode is a chart only. It places no orders and does
+  not use the broker. Combined highs and lows come from matched five-second
+  samples, so extremes inside five seconds are unknown.
+
 ## [2.0.3.5] - 2026-11-20
 
 ### Python SDK 2.3.0 Release

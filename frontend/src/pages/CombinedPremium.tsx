@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { Navbar } from '@/components/layout/Navbar'
 import { ChartPane } from '@/components/trading/ChartPane'
+import { HistoricalPremium } from '@/components/trading/HistoricalPremium'
 import { SymbolSearchDialog } from '@/components/trading/SymbolSearchDialog'
 import { Button } from '@/components/ui/button'
 import { type PremiumPaneHandle, usePremiumGroup } from '@/hooks/usePremiumGroup'
@@ -683,6 +684,21 @@ function CombinedPremiumWorkspace({
       return true
     }
   })
+  const [mode, setMode] = useState<'live' | 'historical'>(() => {
+    try {
+      return localStorage.getItem(`${scope}-mode`) === 'historical' ? 'historical' : 'live'
+    } catch {
+      return 'live'
+    }
+  })
+  const changeMode = (next: 'live' | 'historical') => {
+    setMode(next)
+    try {
+      localStorage.setItem(`${scope}-mode`, next)
+    } catch {
+      /* retain for this visit */
+    }
+  }
   const [fullscreen, setFullscreen] = useState(false)
   useEffect(() => {
     const sync = () => setFullscreen(document.fullscreenElement === document.documentElement)
@@ -785,121 +801,142 @@ function CombinedPremiumWorkspace({
             <option>NIFTY</option>
             <option>SENSEX</option>
           </select>
-          <select
-            aria-label="Group expiry"
-            value={group.expiry}
-            disabled={group.busy || !group.ready}
-            className="rounded border bg-background p-1 text-sm"
-            onChange={(e) => void group.changeExpiry(e.target.value)}
+          <fieldset
+            aria-label="Data source"
+            className="m-0 flex min-w-0 overflow-hidden rounded border p-0 text-xs"
           >
-            {!group.expiry && <option value="">Expiry</option>}
-            {group.expiries.map((date) => (
-              <option key={date}>{date}</option>
+            {(['live', 'historical'] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={mode === value}
+                disabled={group.busy}
+                onClick={() => changeMode(value)}
+                className={`px-2 py-1 ${mode === value ? 'bg-primary text-primary-foreground' : 'bg-background'}`}
+              >
+                {value === 'live' ? 'Live' : 'Historical'}
+              </button>
             ))}
-          </select>
-          <div role="toolbar" aria-label="Shift all unpinned strikes" className="flex gap-1">
-            {[-200, -100, 100, 200].map((step) => (
+          </fieldset>
+          {mode === 'live' && (
+            <>
+              <select
+                aria-label="Group expiry"
+                value={group.expiry}
+                disabled={group.busy || !group.ready}
+                className="rounded border bg-background p-1 text-sm"
+                onChange={(e) => void group.changeExpiry(e.target.value)}
+              >
+                {!group.expiry && <option value="">Expiry</option>}
+                {group.expiries.map((date) => (
+                  <option key={date}>{date}</option>
+                ))}
+              </select>
+              <div role="toolbar" aria-label="Shift all unpinned strikes" className="flex gap-1">
+                {[-200, -100, 100, 200].map((step) => (
+                  <Button
+                    key={step}
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2"
+                    disabled={group.busy || !group.ready}
+                    onClick={() => void group.shift(step)}
+                  >
+                    {step > 0 ? '+' : ''}
+                    {step}
+                  </Button>
+                ))}
+              </div>
               <Button
-                key={step}
                 size="sm"
                 variant="outline"
-                className="h-7 px-2"
-                disabled={group.busy || !group.ready}
-                onClick={() => void group.shift(step)}
+                className="h-7"
+                disabled={group.busy || !group.expiry || !group.ready}
+                onClick={() => void group.centre()}
               >
-                {step > 0 ? '+' : ''}
-                {step}
+                Centre on ATM
               </Button>
-            ))}
-          </div>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7"
-            disabled={group.busy || !group.expiry || !group.ready}
-            onClick={() => void group.centre()}
-          >
-            Centre on ATM
-          </Button>
-          <label className="text-xs">
-            Spacing{' '}
-            <select
-              aria-label="Initial strike spacing"
-              value={group.spacing}
-              onChange={(e) => group.setSpacing(Number(e.target.value))}
-              className="rounded border bg-background p-1"
-            >
-              {[50, 100, 200, 500].map((n) => (
-                <option key={n}>{n}</option>
-              ))}
-            </select>
-          </label>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7"
-            disabled={group.busy || !group.undo}
-            onClick={() => void group.undo?.()}
-          >
-            Undo strikes
-          </Button>
-          <select
-            aria-label="All chart timeframes"
-            defaultValue=""
-            disabled={group.busy || !group.ready}
-            className="rounded border bg-background p-1 text-sm"
-            onChange={(e) => {
-              const interval = e.target.value
-              if (interval) void group.timeframe(interval)
-              e.target.value = ''
-            }}
-          >
-            <option value="">Timeframe: all charts</option>
-            {['1m', '2m', '3m', '5m', '10m', '15m', '30m', '1h', 'D'].map((iv) => (
-              <option key={iv}>{iv}</option>
-            ))}
-          </select>
-          <label className="text-sm">
-            Charts{' '}
-            <select
-              aria-label="Number of charts"
-              disabled={group.busy}
-              className="rounded border bg-background p-1"
-              value={count}
-              onChange={(e) => setCount(Number(e.target.value))}
-            >
-              {[1, 2, 4, 5, 6].map((n) => (
-                <option key={n}>{n}</option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-1 text-xs">
-            <input
-              type="checkbox"
-              checked={fit}
-              onChange={(e) => {
-                setFit(e.target.checked)
-                try {
-                  localStorage.setItem(`${scope}-fit`, e.target.checked ? '1' : '0')
-                } catch {
-                  /* visit */
-                }
-              }}
-            />
-            Fit all charts
-          </label>
-          <label className="text-sm">
-            Layout{' '}
-            <select
-              aria-label="Chart layout"
-              className="rounded border bg-background p-1"
-              value={columns}
-              onChange={(e) => setColumns(e.target.value as typeof columns)}
-            >
-              <option value="grid">Grid</option>
-              <option value="columns">Side by side</option>
-            </select>
-          </label>
+              <label className="text-xs">
+                Spacing{' '}
+                <select
+                  aria-label="Initial strike spacing"
+                  value={group.spacing}
+                  onChange={(e) => group.setSpacing(Number(e.target.value))}
+                  className="rounded border bg-background p-1"
+                >
+                  {[50, 100, 200, 500].map((n) => (
+                    <option key={n}>{n}</option>
+                  ))}
+                </select>
+              </label>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7"
+                disabled={group.busy || !group.undo}
+                onClick={() => void group.undo?.()}
+              >
+                Undo strikes
+              </Button>
+              <select
+                aria-label="All chart timeframes"
+                defaultValue=""
+                disabled={group.busy || !group.ready}
+                className="rounded border bg-background p-1 text-sm"
+                onChange={(e) => {
+                  const interval = e.target.value
+                  if (interval) void group.timeframe(interval)
+                  e.target.value = ''
+                }}
+              >
+                <option value="">Timeframe: all charts</option>
+                {['1m', '2m', '3m', '5m', '10m', '15m', '30m', '1h', 'D'].map((iv) => (
+                  <option key={iv}>{iv}</option>
+                ))}
+              </select>
+              <label className="text-sm">
+                Charts{' '}
+                <select
+                  aria-label="Number of charts"
+                  disabled={group.busy}
+                  className="rounded border bg-background p-1"
+                  value={count}
+                  onChange={(e) => setCount(Number(e.target.value))}
+                >
+                  {[1, 2, 4, 5, 6].map((n) => (
+                    <option key={n}>{n}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1 text-xs">
+                <input
+                  type="checkbox"
+                  checked={fit}
+                  onChange={(e) => {
+                    setFit(e.target.checked)
+                    try {
+                      localStorage.setItem(`${scope}-fit`, e.target.checked ? '1' : '0')
+                    } catch {
+                      /* visit */
+                    }
+                  }}
+                />
+                Fit all charts
+              </label>
+              <label className="text-sm">
+                Layout{' '}
+                <select
+                  aria-label="Chart layout"
+                  className="rounded border bg-background p-1"
+                  value={columns}
+                  onChange={(e) => setColumns(e.target.value as typeof columns)}
+                >
+                  <option value="grid">Grid</option>
+                  <option value="columns">Side by side</option>
+                </select>
+              </label>
+            </>
+          )}
           {!chartView && (
             <Link
               className="ml-auto text-sm underline"
@@ -930,7 +967,7 @@ function CombinedPremiumWorkspace({
           </Button>
         </div>
       </header>
-      {group.message && (
+      {mode === 'live' && group.message && (
         <output className="flex items-center gap-2 px-2 py-1 text-xs">
           {group.message}
           <Button
@@ -943,7 +980,7 @@ function CombinedPremiumWorkspace({
           </Button>
         </output>
       )}
-      {group.proposal.length > 0 && (
+      {mode === 'live' && group.proposal.length > 0 && (
         <section
           className="flex flex-wrap items-center gap-2 border-b p-2 text-xs"
           aria-label="Review alternative strikes"
@@ -967,9 +1004,10 @@ function CombinedPremiumWorkspace({
           {error}
         </p>
       )}
-      {!credentials && !error && <p className="p-3">Connecting to OpenAlgo…</p>}
+      {mode === 'live' && !credentials && !error && <p className="p-3">Connecting to OpenAlgo…</p>}
       <main className="min-h-0 flex-1 overflow-auto p-1">
-        {credentials && (
+        {mode === 'historical' && <HistoricalPremium index={index} scope={scope} />}
+        {mode === 'live' && credentials && (
           <div
             className="grid h-full gap-1"
             style={{
