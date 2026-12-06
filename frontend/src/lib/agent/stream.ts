@@ -31,7 +31,16 @@
  * therefore render from one set of types rather than two that drift.
  */
 
-import type { ConfirmRequirement, DoneReason, ErrorKind, NoticeLevel, Usage } from '@/api/agent'
+import type {
+  CompactionBy,
+  ConfirmRequirement,
+  DoneReason,
+  EngineRequest,
+  EngineRequestResolution,
+  ErrorKind,
+  NoticeLevel,
+  Usage,
+} from '@/api/agent'
 import { fetchCSRFToken } from '@/api/client'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || ''
@@ -173,6 +182,19 @@ export interface ConfirmFrame {
   requirements: ConfirmRequirement[]
 }
 
+/**
+ * An engine parked an order or connector call until the trader answers it.
+ *
+ * Unlike `confirm`, the stream stays open. The answer is posted to the
+ * requests route, and its outcome arrives on this same stream.
+ */
+export type EngineRequestFrame = { type: 'engine_request' } & EngineRequest
+
+/** The outcome of a parked engine call. The stream carries on after it. */
+export type EngineRequestResolvedFrame = {
+  type: 'engine_request_resolved'
+} & EngineRequestResolution
+
 /** An out-of-band message about the run rather than from the model. */
 export interface NoticeFrame {
   type: 'notice'
@@ -192,6 +214,26 @@ export interface NoticeFrame {
  * its notices, so one renderer serves the live turn and the reloaded one.
  */
 export type UsageFrame = { type: 'usage' } & Usage
+
+/**
+ * Earlier turns were condensed into a summary.
+ *
+ * With a `message_id`, OpenAlgo's own summary, stored as that `compaction`
+ * row and announced at the start of the first turn that reads it. Without
+ * one, the engine running this turn condensed its own session.
+ */
+export interface CompactionFrame {
+  type: 'compaction'
+  by: CompactionBy
+  message_id: number | string
+  summary: string
+}
+
+/** The provider's quick model answers this message, not the model chosen. */
+export interface QuickModelFrame {
+  type: 'quick_model'
+  model: string
+}
 
 /** The run failed. The upstream message is carried verbatim. */
 export interface ErrorFrame {
@@ -217,8 +259,12 @@ export type AgentFrame =
   | VizFrame
   | ChartCommandFrame
   | ConfirmFrame
+  | EngineRequestFrame
+  | EngineRequestResolvedFrame
   | NoticeFrame
   | UsageFrame
+  | CompactionFrame
+  | QuickModelFrame
   | ErrorFrame
   | DoneFrame
 
