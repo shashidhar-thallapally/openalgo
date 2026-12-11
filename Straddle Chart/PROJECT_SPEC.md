@@ -20,3 +20,9 @@ Expired contracts should get prices from History folder
 Choosing expiry/contract should be much quicker. Click stike price should display SD chart.
 Remove default volume
 WHite color in price like TV. Dark black background
+
+
+
+When changing time interval, it should change only the window I selected, instead it is chaging first window, then second windo.
+Give an option for AUTO at the bottom of each window.or on top. So that when click on it chart should be auto adjusted to window.
+On the top banner beside Cmbpr and layout, display the chosen spot price and synthetic fut price live.

@@ -4,6 +4,7 @@ import {
   choosePremiumExpiry,
   contractParts,
   expiryClose,
+  forwardAtmStrike,
   makePremiumPair,
   normalizeExpiry,
   type PremiumIndex,
@@ -22,6 +23,8 @@ export interface PremiumPaneHandle {
   supports(interval: string): boolean
   interval(interval: string): boolean
 }
+
+const ATM_STRIKES = 3
 
 export function usePremiumGroup(
   index: PremiumIndex,
@@ -73,6 +76,16 @@ export function usePremiumGroup(
 
   async function transact(targets: Array<[number, PremiumPair]>, remember = true) {
     if (!targets.length) throw new Error('Select at least one unpinned chart.')
+    // A user-driven change leaves a chart alone when its contracts already are the requested ones.
+    // Restoring after a page load must still load every chart, so it keeps them all.
+    if (remember) {
+      const changed = targets.filter(([slot, pair]) => {
+        const held = handles.current.get(slot)!.pair()
+        return !(held && held.ce.symbol === pair.ce.symbol && held.pe.symbol === pair.pe.symbol)
+      })
+      if (!changed.length) return
+      targets = changed
+    }
     const checks = await Promise.allSettled(
       targets.map(([slot, pair]) => handles.current.get(slot)!.validate(pair))
     )
@@ -143,16 +156,17 @@ export function usePremiumGroup(
       if (alive.current) setBusy(false)
     }
   }
-  async function readChain(date: string) {
+  // The full list prices every listed strike; reading only the ATM strike needs a handful.
+  async function readChain(date: string, strikeCount = 30) {
     const result = await optionChainApi.getOptionChain(
       apiKey!,
       index,
       premiumExchange(index),
       date,
-      30
+      strikeCount
     )
     if (result.status !== 'success') throw new Error(result.message ?? 'Unable to load strike list')
-    if (alive.current) setChain(result)
+    if (alive.current && strikeCount >= 30) setChain(result)
     return result
   }
   const slots = () =>
@@ -220,9 +234,10 @@ export function usePremiumGroup(
     })
   const centre = () =>
     run(async () => {
-      const data = await readChain(expiry)
-      if (!Number.isFinite(data.atm_strike) || data.atm_strike <= 0)
+      const read = await readChain(expiry, ATM_STRIKES)
+      if (!Number.isFinite(read.atm_strike) || read.atm_strike <= 0)
         throw new Error('ATM quote unavailable')
+      const data = { ...read, atm_strike: forwardAtmStrike(read.atm_strike, read.chain) }
       const movable = slots().filter(([, h]) => !h.pinned())
       const pairs = movable.flatMap(([, h]) => (h.pair() ? [h.pair()!] : []))
       const centreStrike = pairs.length
@@ -241,6 +256,28 @@ export function usePremiumGroup(
         ])
       )
     })
+  // A deliberate spacing change lays every unpinned chart out again around ATM at the new gap.
+  const changeSpacing = (next: number) => {
+    setSpacing(next)
+    if (!expiry || !handles.current.size) return Promise.resolve()
+    return run(async () => {
+      const read = await readChain(expiry, ATM_STRIKES)
+      if (!Number.isFinite(read.atm_strike) || read.atm_strike <= 0)
+        throw new Error('ATM quote unavailable')
+      const data = { ...read, atm_strike: forwardAtmStrike(read.atm_strike, read.chain) }
+      const movable = slots().filter(([, h]) => !h.pinned())
+      await transact(
+        movable.map(([slot], offset) => [
+          slot,
+          makePremiumPair(
+            index,
+            expiry,
+            data.atm_strike + (offset - Math.floor(movable.length / 2)) * next
+          ),
+        ])
+      )
+    })
+  }
   return {
     register,
     busy,
@@ -250,6 +287,7 @@ export function usePremiumGroup(
     chain,
     spacing,
     setSpacing,
+    changeSpacing,
     ready: !!apiKey && handles.current.size >= count,
     shift,
     centre,

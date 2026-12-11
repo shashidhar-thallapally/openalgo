@@ -1067,6 +1067,15 @@ const RIGHT_PAD_BARS = 4
  * a 10px line under it), so the saved image puts the text where the screen
  * does rather than inventing a second layout.
  */
+const IST_OFFSET_S = 19800
+/** Start (IST midnight) of the trading day before the one holding `to`, skipping weekends. */
+export function previousTradingDayStart(to: number): number {
+  const day = Math.floor((to + IST_OFFSET_S) / 86400)
+  let prev = day - 1
+  // 1970-01-01 was a Thursday, so (day + 4) % 7 is 0 on Sunday and 6 on Saturday.
+  while ((prev + 4) % 7 === 0 || (prev + 4) % 7 === 6) prev -= 1
+  return prev * 86400 - IST_OFFSET_S
+}
 const LEGEND_X = 12
 const LEGEND_Y = 8
 const LEGEND_SUB_Y = 25
@@ -7118,11 +7127,19 @@ export class TradingTerminal {
     if (this.premiumMode) this.exprLegExchange = resolveLeg(expr.symbols[0], 'NFO').exchange
     const expiryEnd = this.premiumMode ? premiumExpiryEnd(source) : undefined
     const to = Math.min(this.gridNow(), expiryEnd ?? Infinity)
+    // A premium pair is two option histories fetched together, once per pane, every time a trader
+    // moves the strikes, so an intraday premium chart fetches only today and the previous trading
+    // day up front. Scrolling left still loads older history on demand.
+    const intraday = /^\d+[smh]$/.test(this.interval)
+    const from =
+      this.premiumMode && intraday
+        ? previousTradingDayStart(to)
+        : to - lookbackDays(this.interval) * 86400
     const request = {
       symbol: source,
       exchange: '',
       interval: this.interval,
-      from: to - lookbackDays(this.interval) * 86400,
+      from,
       to,
     }
     const inner = this.timeframes?.feed ?? this.cachedBars ?? this.rest

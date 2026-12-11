@@ -4,6 +4,7 @@ import { Link } from 'react-router'
 import { Navbar } from '@/components/layout/Navbar'
 import { ChartPane } from '@/components/trading/ChartPane'
 import { HistoricalPremium } from '@/components/trading/HistoricalPremium'
+import { PremiumTicker } from '@/components/trading/PremiumTicker'
 import { SymbolSearchDialog } from '@/components/trading/SymbolSearchDialog'
 import { Button } from '@/components/ui/button'
 import { type PremiumPaneHandle, usePremiumGroup } from '@/hooks/usePremiumGroup'
@@ -118,6 +119,7 @@ function PremiumPane({
   const [ready, setReady] = useState(false)
   const [generation, setGeneration] = useState(0)
   const loadingPair = useRef(false)
+  const listed = useRef(new Set<string>())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [scripts, setScripts] = useState(false)
@@ -147,13 +149,19 @@ function PremiumPane({
     if (contractParts(pair.ce).index !== index)
       throw new Error(`Use the ${contractParts(pair.ce).index} workspace for this contract.`)
     if (usesLocalPremium(premiumExpression(pair.ce, pair.pe)) && archiveExpiry) return
-    for (const leg of [pair.ce, pair.pe]) {
-      const rows = await terminal.current!.search(leg.symbol, leg.exchange, 50)
-      if (!rows.some((row) => row.symbol === leg.symbol && row.exchange === leg.exchange))
-        throw new Error(
-          `Contract unavailable: ${leg.symbol}. Choose a nearby listed strike; no automatic substitution was made.`
-        )
-    }
+    // A listed contract stays listed for the session, so each one is looked up once.
+    await Promise.all(
+      [pair.ce, pair.pe].map(async (leg) => {
+        const key = `${leg.exchange}:${leg.symbol}`
+        if (listed.current.has(key)) return
+        const rows = await terminal.current!.search(leg.symbol, leg.exchange, 50)
+        if (!rows.some((row) => row.symbol === leg.symbol && row.exchange === leg.exchange))
+          throw new Error(
+            `Contract unavailable: ${leg.symbol}. Choose a nearby listed strike; no automatic substitution was made.`
+          )
+        listed.current.add(key)
+      })
+    )
   }
   async function load(pair: Pair, validated = false): Promise<boolean> {
     const owner = terminal.current
@@ -729,7 +737,7 @@ function CombinedPremiumWorkspace({
   const [count, setCount] = useState(() => {
     try {
       const n = Number(localStorage.getItem(`${scope}-count`))
-      return [1, 2, 4, 5, 6].includes(n) ? n : 5
+      return [1, 2, 3, 5, 6].includes(n) ? n : 5
     } catch {
       return 5
     }
@@ -833,7 +841,7 @@ function CombinedPremiumWorkspace({
                 ))}
               </select>
               <div role="toolbar" aria-label="Shift all unpinned strikes" className="flex gap-1">
-                {[-200, -100, 100, 200].map((step) => (
+                {(index === 'NIFTY' ? [-100, -50, 50, 100] : [-200, -100, 100, 200]).map((step) => (
                   <Button
                     key={step}
                     size="sm"
@@ -859,9 +867,10 @@ function CombinedPremiumWorkspace({
               <label className="text-xs">
                 Spacing{' '}
                 <select
-                  aria-label="Initial strike spacing"
+                  aria-label="Strike spacing"
                   value={group.spacing}
-                  onChange={(e) => group.setSpacing(Number(e.target.value))}
+                  disabled={group.busy}
+                  onChange={(e) => void group.changeSpacing(Number(e.target.value))}
                   className="rounded border bg-background p-1"
                 >
                   {[50, 100, 200, 500].map((n) => (
@@ -903,7 +912,7 @@ function CombinedPremiumWorkspace({
                   value={count}
                   onChange={(e) => setCount(Number(e.target.value))}
                 >
-                  {[1, 2, 4, 5, 6].map((n) => (
+                  {[1, 2, 3, 5, 6].map((n) => (
                     <option key={n}>{n}</option>
                   ))}
                 </select>
@@ -967,6 +976,14 @@ function CombinedPremiumWorkspace({
           </Button>
         </div>
       </header>
+      {mode === 'live' && group.expiry && (
+        <PremiumTicker
+          key={`${index}-${group.expiry}`}
+          index={index}
+          expiry={group.expiry}
+          chain={group.chain}
+        />
+      )}
       {mode === 'live' && group.message && (
         <output className="flex items-center gap-2 px-2 py-1 text-xs">
           {group.message}

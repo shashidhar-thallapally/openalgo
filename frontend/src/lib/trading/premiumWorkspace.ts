@@ -147,3 +147,21 @@ export function adoptPremiumChartPreferences(
   }
   storage.setItem(`${base}-shared-presentation-v1`, '1')
 }
+
+interface PricedStrike {
+  strike: number
+  ce?: { ltp?: number } | null
+  pe?: { ltp?: number } | null
+}
+/** The listed strike nearest the synthetic future, found from the spot-based strike's call and put. */
+export function forwardAtmStrike(spotStrike: number, rows: PricedStrike[]): number {
+  const row = rows.find((r) => r.strike === spotStrike)
+  const ce = row?.ce?.ltp
+  const pe = row?.pe?.ltp
+  if (!ce || !pe) return spotStrike
+  const synthetic = spotStrike + ce - pe
+  let best = spotStrike
+  for (const r of rows)
+    if (Math.abs(r.strike - synthetic) < Math.abs(best - synthetic)) best = r.strike
+  return best
+}

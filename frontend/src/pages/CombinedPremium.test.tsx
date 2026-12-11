@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useEffect } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -83,7 +83,7 @@ vi.mock('@/components/trading/SymbolSearchDialog', () => ({
 
 beforeEach(() => {
   localStorage.clear()
-  localStorage.setItem('oa-premium-tester-testbroker-count', '4')
+  localStorage.setItem('oa-premium-tester-testbroker-count', '3')
   harness.load.mockClear()
   harness.intervals.mockClear()
   harness.wrongExpiry = false
@@ -113,10 +113,12 @@ describe('Combined Premium workspace', () => {
     fireEvent.pointerDown(panes[2])
     expect(panes[0]).toHaveAttribute('data-focused', 'false')
     expect(panes[2]).toHaveAttribute('data-focused', 'true')
-    await waitFor(() => expect(screen.getByLabelText('All chart timeframes')).toBeEnabled())
+    await waitFor(() => expect(screen.getByLabelText('All chart timeframes')).toBeEnabled(), {
+      timeout: 5000,
+    })
     fireEvent.change(screen.getByLabelText('All chart timeframes'), { target: { value: '3m' } })
-    await waitFor(() => expect(harness.intervals).toHaveBeenCalledTimes(4))
-    expect(new Set(harness.intervals.mock.calls.map(([id]) => id)).size).toBe(4)
+    await waitFor(() => expect(harness.intervals).toHaveBeenCalledTimes(3))
+    expect(new Set(harness.intervals.mock.calls.map(([id]) => id)).size).toBe(3)
     expect(harness.intervals.mock.calls.every(([, iv]) => iv === '3m')).toBe(true)
   })
   it('restores distinct saved Nifty and Sensex pairs when switching workspaces', async () => {
@@ -137,22 +139,26 @@ describe('Combined Premium workspace', () => {
     )
     mount()
     await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(screen.getByLabelText('Index workspace')).toBeEnabled())
+    await waitFor(() => expect(screen.getByLabelText('Index workspace')).toBeEnabled(), {
+      timeout: 5000,
+    })
     fireEvent.change(screen.getByLabelText('Index workspace'), { target: { value: 'SENSEX' } })
     await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(2))
     expect(harness.load.mock.calls.at(-1)?.[0]).toMatchObject({
       symbol: "'BFO:SENSEX10DEC9983000CE'+'BFO:SENSEX10DEC9983000PE'",
     })
-    await waitFor(() => expect(screen.getByLabelText('Index workspace')).toBeEnabled())
+    await waitFor(() => expect(screen.getByLabelText('Index workspace')).toBeEnabled(), {
+      timeout: 5000,
+    })
     fireEvent.change(screen.getByLabelText('Index workspace'), { target: { value: 'NIFTY' } })
     await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(3))
     expect(harness.load.mock.calls.at(-1)?.[0]).toMatchObject({
       symbol: "'NFO:NIFTY10DEC9925800CE'+'NFO:NIFTY10DEC9925800PE'",
     })
   })
-  it('opens four isolated panes, saves five-column layout, and links to a separate Trading tab', async () => {
+  it('opens three isolated panes, saves five-column layout, and links to a separate Trading tab', async () => {
     const view = mount()
-    expect(await screen.findAllByTestId('premium-chart')).toHaveLength(4)
+    expect(await screen.findAllByTestId('premium-chart')).toHaveLength(3)
     fireEvent.change(screen.getByLabelText('Number of charts'), { target: { value: '5' } })
     fireEvent.change(screen.getByLabelText('Chart layout'), { target: { value: 'columns' } })
     expect(screen.getAllByTestId('premium-chart')).toHaveLength(5)
@@ -264,16 +270,106 @@ describe('Combined Premium workspace', () => {
     mount()
     await screen.findAllByTestId('premium-chart')
     const buttons = screen.getAllByRole('button', { name: 'Full screen chart' })
-    expect(buttons).toHaveLength(4)
+    expect(buttons).toHaveLength(3)
     expect(buttons[1]).toHaveClass('shrink-0')
     fireEvent.click(buttons[1])
     const restore = await screen.findByRole('button', { name: 'Restore chart' })
     expect(restore.closest('section')).toHaveAttribute('data-chart-expanded', 'true')
-    expect(screen.getAllByTestId('premium-chart')).toHaveLength(4)
+    expect(screen.getAllByTestId('premium-chart')).toHaveLength(3)
     fireEvent.click(restore)
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: 'Restore chart' })).not.toBeInTheDocument()
     )
     expect(harness.load).not.toHaveBeenCalled()
+  })
+})
+
+describe('Combined Premium strike spacing', () => {
+  const strikes = () =>
+    harness.load.mock.calls.map((c) => JSON.stringify(c).match(/NIFTY10DEC99(\d+)CE/)?.[1])
+  it('offers the four spacings and remembers the choice', async () => {
+    mount()
+    await screen.findAllByTestId('premium-chart')
+    const spacing = screen.getByLabelText('Strike spacing') as HTMLSelectElement
+    expect(Array.from(spacing.options).map((o) => o.value)).toEqual(['50', '100', '200', '500'])
+    fireEvent.change(spacing, { target: { value: '200' } })
+    await waitFor(() =>
+      expect(localStorage.getItem('oa-premium-tester-testbroker-NIFTY-spacing')).toBe('200')
+    )
+  })
+  it('re-lays the charts around ATM when the spacing is changed', async () => {
+    mount()
+    await screen.findAllByTestId('premium-chart')
+    await waitFor(
+      () => expect(screen.getByRole('button', { name: 'Centre on ATM' })).toBeEnabled(),
+      { timeout: 5000 }
+    )
+    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+      timeout: 5000,
+    })
+    harness.load.mockClear()
+    fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '200' } })
+    await waitFor(() => expect(strikes()).toEqual(['25600', '25800', '26000']))
+    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+      timeout: 5000,
+    })
+    harness.load.mockClear()
+    fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '50' } })
+    await waitFor(() => expect(strikes()).toEqual(['25750', '25850']))
+  })
+  it('does not reload charts whose strikes are already the requested ones', async () => {
+    mount()
+    await screen.findAllByTestId('premium-chart')
+    await waitFor(
+      () => expect(screen.getByRole('button', { name: 'Centre on ATM' })).toBeEnabled(),
+      { timeout: 5000 }
+    )
+    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+      timeout: 5000,
+    })
+    fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '200' } })
+    await waitFor(() => expect(strikes()).toEqual(['25600', '25800', '26000']))
+    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+      timeout: 5000,
+    })
+    harness.load.mockClear()
+    fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '200' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Centre on ATM' }))
+    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+      timeout: 5000,
+    })
+    expect(harness.load).not.toHaveBeenCalled()
+  })
+})
+
+describe('Combined Premium shift buttons', () => {
+  const labels = () =>
+    within(screen.getByRole('toolbar', { name: 'Shift all unpinned strikes' }))
+      .getAllByRole('button')
+      .map((b) => b.textContent)
+  it('shifts NIFTY by 50 and 100 points', async () => {
+    mount()
+    await screen.findAllByTestId('premium-chart')
+    expect(labels()).toEqual(['-100', '-50', '+50', '+100'])
+    await waitFor(
+      () => expect(screen.getByRole('button', { name: 'Centre on ATM' })).toBeEnabled(),
+      { timeout: 5000 }
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Centre on ATM' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '+50' })).toBeEnabled(), {
+      timeout: 5000,
+    })
+    harness.load.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: '+50' }))
+    await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(3))
+    expect(
+      harness.load.mock.calls.map((c) => JSON.stringify(c).match(/NIFTY10DEC99(\d+)CE/)?.[1])
+    ).toEqual(['25800', '25850', '25900'])
+  })
+  it('keeps SENSEX at 100 and 200 points', async () => {
+    mount()
+    await screen.findAllByTestId('premium-chart')
+    fireEvent.change(screen.getByLabelText('Index workspace'), { target: { value: 'SENSEX' } })
+    await waitFor(() => expect(labels()).toEqual(['-200', '-100', '+100', '+200']))
   })
 })

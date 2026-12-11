@@ -1,0 +1,356 @@
+//@version=6
+indicator("Adaptive Supertrend Toolkit", overlay = true, max_labels_count = 500)
+
+const string trendGroup = "Trend and volatility"
+const string signalGroup = "Signals and comparison"
+const string riskGroup = "Stops and targets"
+const string displayGroup = "Display"
+
+autoEnabled = input.bool(true, "Enable auto method selection", group = signalGroup)
+evaluationInterval = input.int(30, "Evaluation interval (bars)", 1, group = signalGroup)
+mode = input.string("Hybrid", "Manual method override", options = ["Percentile", "Regime", "Z-Score", "Dynamic Period", "Rate of Change", "Multi-Timeframe", "Hybrid"], group = trendGroup)
+atrLength = input.int(10, "Base ATR length", 1, 50, group = trendGroup)
+base = input.float(3, "Base multiplier", 0.1, group = trendGroup)
+percentWindow = input.int(100, "Percentile lookback", 10, 500, group = trendGroup)
+percentSensitivity = input.float(0.5, "Percentile sensitivity", 0, group = trendGroup)
+regimeLength = input.int(50, "Regime MA length", 1, group = trendGroup)
+zWindow = input.int(100, "Z-score lookback", 10, 500, group = trendGroup)
+sensitivity = input.float(0.3, "Z-score sensitivity", 0, group = trendGroup)
+lowFactor = input.float(4, "Low volatility multiplier", 0.1, group = trendGroup)
+normalFactor = input.float(2.5, "Normal volatility multiplier", 0.1, group = trendGroup)
+highFactor = input.float(1.5, "High volatility multiplier", 0.1, group = trendGroup)
+fastLength = input.int(7, "Fast ATR length", 1, group = trendGroup)
+slowLength = input.int(20, "Slow ATR length", 1, group = trendGroup)
+periodSensitivity = input.float(50, "Period change sensitivity", 0, 100, group = trendGroup)
+rocSensitivity = input.float(0.4, "ROC sensitivity", 0, group = trendGroup)
+mtfSensitivity = input.float(0.5, "MTF sensitivity", 0, group = trendGroup)
+rocLength = input.int(20, "ATR rate of change lookback", 1, group = trendGroup)
+higherTimeframe = input.timeframe("D", "Higher timeframe", group = trendGroup)
+hybridLength = input.int(5, "Hybrid smoothing", 1, group = trendGroup)
+signalTiming = input.string("Bar close", "Signal timing", options = ["Bar close", "Live preview"], group = signalGroup)
+filterRsi = input.bool(true, "Use RSI confirmation", group = signalGroup)
+filterMacd = input.bool(true, "Use MACD confirmation", group = signalGroup)
+rsiLength = input.int(14, "RSI length", 1, group = signalGroup)
+rsiBuy = input.float(55, "RSI buy threshold", 0, 100, group = signalGroup)
+rsiSell = input.float(45, "RSI sell threshold", 0, 100, group = signalGroup)
+macdFast = input.int(12, "MACD fast length", 1, group = signalGroup)
+macdSlow = input.int(26, "MACD slow length", 1, group = signalGroup)
+macdSmooth = input.int(9, "MACD signal length", 1, group = signalGroup)
+statsDays = input.int(60, "Comparison lookback (calendar days)", 1, 365, group = signalGroup)
+minTrades = input.int(5, "Minimum closed trades for Auto", 1, group = signalGroup)
+criterion = input.string("Total points", "Auto ranking", options = ["Total points", "Win rate", "Average points"], group = signalGroup)
+enableStop = input.bool(true, "Enable trailing stop", group = riskGroup)
+stopMode = input.string("ATR", "Trailing distance", options = ["ATR", "Percent", "Points"], group = riskGroup)
+stopAtr = input.float(1.5, "Stop ATR multiplier", 0.01, group = riskGroup)
+stopPercent = input.float(1, "Stop percent", 0.01, group = riskGroup)
+stopPoints = input.float(50, "Stop fixed points", 0.01, group = riskGroup)
+showStopLine = input.bool(true, "Show trailing stop line", group = riskGroup)
+stopColor = input.color(#FF9800, "Stop line color", group = riskGroup)
+alertStop = input.bool(true, "Alert on stop touch", group = riskGroup)
+enableTargets = input.bool(true, "Enable targets", group = riskGroup)
+targetMode = input.string("ATR", "Target distances", options = ["ATR", "Risk multiple", "Points"], group = riskGroup)
+atrT1 = input.float(2, "ATR T1", 0.01, inline = "atr", group = riskGroup)
+atrT2 = input.float(4, "T2", 0.01, inline = "atr", group = riskGroup)
+atrT3 = input.float(6, "T3", 0.01, inline = "atr", group = riskGroup)
+riskT1 = input.float(1.5, "Risk T1", 0.01, inline = "risk", group = riskGroup)
+riskT2 = input.float(3, "T2", 0.01, inline = "risk", group = riskGroup)
+riskT3 = input.float(5, "T3", 0.01, inline = "risk", group = riskGroup)
+pointsT1 = input.float(50, "Points T1", 0.01, inline = "pts", group = riskGroup)
+pointsT2 = input.float(100, "T2", 0.01, inline = "pts", group = riskGroup)
+pointsT3 = input.float(150, "T3", 0.01, inline = "pts", group = riskGroup)
+showTargetLines = input.bool(true, "Show target lines", group = riskGroup)
+targetColor1 = input.color(#00DFF2, "Target 1 color", group = riskGroup)
+targetColor2 = input.color(#00BBD1, "Target 2 color", group = riskGroup)
+targetColor3 = input.color(#0097A7, "Target 3 color", group = riskGroup)
+alertTargets = input.bool(true, "Alert on target touch", group = riskGroup)
+dailyReset = input.bool(true, "Clear levels each trading day on intraday charts", group = riskGroup)
+showShade = input.bool(true, "Shade trend", group = displayGroup)
+showPanel = input.bool(true, "Show info table", group = displayGroup)
+showComparison = input.bool(true, "Show all methods comparison", group = displayGroup)
+bull = input.color(#4CAF50, "Bullish color", group = displayGroup)
+bear = input.color(#F53246, "Bearish color", group = displayGroup)
+panelCorner = input.string("Bottom right", "Panel position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = displayGroup)
+panelSize = input.string("Tiny", "Panel text size", options = ["Tiny", "Small", "Normal"], group = displayGroup)
+
+atr = ta.atr(atrLength)
+rank = nz(ta.percentrank(atr, percentWindow), 50) / 100
+atrMean = ta.sma(atr, zWindow)
+atrDev = ta.stdev(atr, zWindow)
+z = atrDev > 0 ? (atr - atrMean) / atrDev : 0.0
+regimeMean = ta.sma(atr, regimeLength)
+regimeRatio = regimeMean > 0 ? atr / regimeMean : 1.0
+regime = regimeRatio < 0.75 ? "Low" : regimeRatio > 1.25 ? "High" : "Normal"
+atrRoc = nz(ta.roc(atr, rocLength), 0) / 100
+htfAtr = request.security(syminfo.tickerid, higherTimeframe, ta.atr(atrLength)[1], lookahead = barmerge.lookahead_on)
+htfRatio = timeframe.in_seconds(higherTimeframe) > timeframe.in_seconds() and htfAtr > 0 ? atr / htfAtr : 1.0
+
+factor(float adjustment) =>
+    base * math.max(0.35, math.min(2.5, adjustment))
+
+percentFactor = factor(1 + percentSensitivity * (1 - 2 * rank))
+regimeFactor = regime == "Low" ? lowFactor : regime == "High" ? highFactor : normalFactor
+zFactor = factor(1 - sensitivity * z)
+rocFactor = factor(1 - rocSensitivity * atrRoc)
+mtfFactor = factor(1 + mtfSensitivity * (1 - htfRatio))
+fastAtr = ta.atr(fastLength)
+slowAtr = ta.atr(slowLength)
+dynamicWeight = math.max(0.0, math.min(1.0, 0.5 + (rank - 0.5) * periodSensitivity / 50))
+dynamicAtr = slowAtr + dynamicWeight * (fastAtr - slowAtr)
+percentWidth = atr * percentFactor
+regimeWidth = atr * regimeFactor
+zWidth = atr * zFactor
+dynamicWidth = dynamicAtr * base
+rocWidth = atr * rocFactor
+mtfWidth = atr * mtfFactor
+hybridWidth = ta.ema((percentWidth + regimeWidth + zWidth + dynamicWidth + rocWidth + mtfWidth) / 6, hybridLength)
+
+rsi = ta.rsi(close, rsiLength)
+[macdLine, macdSignal, macdHist] = ta.macd(close, macdFast, macdSlow, macdSmooth)
+allowLong = (not filterRsi or rsi >= rsiBuy) and (not filterMacd or macdHist > 0)
+allowShort = (not filterRsi or rsi <= rsiSell) and (not filterMacd or macdHist < 0)
+
+// Each written call maintains an independent Supertrend and confirmed reversal ledger.
+// A trade is counted at the exit timestamp. The ledger uses gross price points.
+evaluate(float width) =>
+    var float upper = na
+    var float lower = na
+    var int trend = 1
+    float rawUpper = hl2 + width
+    float rawLower = hl2 - width
+    float priorUpper = upper[1]
+    float priorLower = lower[1]
+    upper := na(priorUpper) or close[1] > priorUpper ? rawUpper : math.min(rawUpper, priorUpper)
+    lower := na(priorLower) or close[1] < priorLower ? rawLower : math.max(rawLower, priorLower)
+    if not na(priorUpper) and not na(width)
+        trend := trend == 1 ? (close < lower ? -1 : 1) : (close > upper ? 1 : -1)
+    // Keep an unconfirmed reversal pending until momentum aligns or the band flips again.
+    var int pending = 0
+    if trend != trend[1] and not na(width)
+        pending := trend
+    bool aligned = pending == 1 ? allowLong : pending == -1 and allowShort
+    int signal = aligned ? pending : 0
+    if signal != 0
+        pending := 0
+
+    var int side = 0
+    var float entry = na
+    var array<int> exitTimes = array.new<int>()
+    var array<float> results = array.new<float>()
+    var float total = 0.0
+    var int wins = 0
+    if barstate.isconfirmed
+        if signal != 0 and signal != side
+            if side != 0
+                float points = (close - entry) * side
+                array.push(exitTimes, time)
+                array.push(results, points)
+                total += points
+                wins += points > 0 ? 1 : 0
+            entry := close
+            side := signal
+        int cutoff = time - statsDays * 86400000
+        while array.size(exitTimes) > 0 and array.first(exitTimes) < cutoff
+            int expiredTime = array.shift(exitTimes)
+            float expiredPoints = array.shift(results)
+            total -= expiredPoints
+            wins -= expiredPoints > 0 ? 1 : 0
+    int trades = array.size(results)
+    [trend == 1 ? lower : upper, trend, signal, trades == 0 ? 0.0 : total, trades, wins]
+
+[pLine, pTrend, pSignal, pPoints, pTrades, pWins] = evaluate(percentWidth)
+[rLine, rTrend, rSignal, rPoints, rTrades, rWins] = evaluate(regimeWidth)
+[zLine, zTrend, zSignal, zPoints, zTrades, zWins] = evaluate(zWidth)
+[dLine, dTrend, dSignal, dPoints, dTrades, dWins] = evaluate(dynamicWidth)
+[vLine, vTrend, vSignal, vPoints, vTrades, vWins] = evaluate(rocWidth)
+[mLine, mTrend, mSignal, mPoints, mTrades, mWins] = evaluate(mtfWidth)
+[hLine, hTrend, hSignal, hPoints, hTrades, hWins] = evaluate(hybridWidth)
+
+var array<string> names = array.from("Percentile", "Regime", "Z-Score", "Dynamic Period", "Rate of Change", "Multi-Timeframe", "Hybrid")
+totals = array.from(pPoints, rPoints, zPoints, dPoints, vPoints, mPoints, hPoints)
+counts = array.from(pTrades, rTrades, zTrades, dTrades, vTrades, mTrades, hTrades)
+winners = array.from(pWins, rWins, zWins, dWins, vWins, mWins, hWins)
+int manualIndex = array.indexof(names, mode)
+var int nextAuto = manualIndex
+int active = autoEnabled ? nextAuto : manualIndex
+// A winner selected at the close takes effect on the next bar.
+if autoEnabled and barstate.isconfirmed and (bar_index + 1) % evaluationInterval == 0
+    float bestScore = na
+    nextAuto := manualIndex
+    for i = 0 to 6
+        int count = array.get(counts, i)
+        if count >= minTrades
+            float total = array.get(totals, i)
+            float score = criterion == "Win rate" ? float(array.get(winners, i)) / count : criterion == "Average points" ? total / count : total
+            if na(bestScore) or score > bestScore
+                bestScore := score
+                nextAuto := i
+
+trendLine = array.get(array.from(pLine, rLine, zLine, dLine, vLine, mLine, hLine), active)
+trend = array.get(array.from(pTrend, rTrend, zTrend, dTrend, vTrend, mTrend, hTrend), active)
+signal = array.get(array.from(pSignal, rSignal, zSignal, dSignal, vSignal, mSignal, hSignal), active)
+activeWidth = array.get(array.from(percentWidth, regimeWidth, zWidth, dynamicWidth, rocWidth, mtfWidth, hybridWidth), active)
+
+accent = color.rgb(120, 159, 255)
+trendColor = trend == 1 ? bull : bear
+trendPlot = plot(trendLine, "Adaptive Supertrend", trendColor, 2)
+pricePlot = plot(hl2, "Fill anchor", display = display.none)
+fill(trendPlot, pricePlot, showShade ? color.new(trendColor, 91) : na, fillgaps = false)
+
+stopDistance(float anchor) =>
+    math.max(syminfo.mintick, stopMode == "ATR" ? atr * stopAtr : stopMode == "Percent" ? math.abs(anchor) * stopPercent / 100 : stopPoints)
+
+targetDistance(int index, float initialRisk) =>
+    switch targetMode
+        "ATR" => atr * (index == 0 ? atrT1 : index == 1 ? atrT2 : atrT3)
+        "Risk multiple" => initialRisk * (index == 0 ? riskT1 : index == 1 ? riskT2 : riskT3)
+        => index == 0 ? pointsT1 : index == 1 ? pointsT2 : pointsT3
+
+targetColor(int index) =>
+    index == 0 ? targetColor1 : index == 1 ? targetColor2 : targetColor3
+
+var int side = 0
+var float entry = na
+var float trail = na
+var float extreme = na
+var bool stopped = false
+var line stopLine = na
+var array<line> levels = array.new<line>(3)
+var array<float> prices = array.new<float>(3)
+var array<bool> hits = array.new<bool>(3, false)
+bool stopHit = false
+bool firstHit = false
+bool secondHit = false
+bool thirdHit = false
+bool reset = dailyReset and timeframe.isintraday and timeframe.change("D")
+bool newTrade = signal != 0 and (signal != side or stopped or reset) and not na(atr)
+bool buy = newTrade and signal == 1 and (barstate.isconfirmed or signalTiming == "Live preview")
+bool sell = newTrade and signal == -1 and (barstate.isconfirmed or signalTiming == "Live preview")
+
+if barstate.isconfirmed
+    if reset or newTrade
+        line.delete(stopLine)
+        stopLine := na
+        for i = 0 to 2
+            line.delete(array.get(levels, i))
+            array.set(levels, i, na)
+            array.set(prices, i, na)
+            array.set(hits, i, false)
+        side := 0
+        entry := na
+        trail := na
+        stopped := false
+
+    if newTrade
+        side := signal
+        entry := close
+        extreme := entry
+        float initialRisk = stopDistance(entry)
+        if enableStop
+            trail := entry - side * initialRisk
+            if showStopLine
+                stopLine := line.new(bar_index, trail, bar_index + 1, trail, extend = extend.right, color = stopColor, width = 2)
+        if enableTargets
+            for i = 0 to 2
+                float target = entry + side * targetDistance(i, initialRisk)
+                array.set(prices, i, target)
+                if showTargetLines
+                    array.set(levels, i, line.new(bar_index, target, bar_index + 1, target, extend = extend.right, color = targetColor(i), style = line.style_dashed))
+    else if side != 0
+        // Target markers record price touches for the signal setup, even after its stop fires.
+        if enableTargets
+            for i = 0 to 2
+                float target = array.get(prices, i)
+                bool touched = side == 1 ? high >= target : low <= target
+                if touched and not array.get(hits, i)
+                    array.set(hits, i, true)
+                    if showTargetLines
+                        line.set_color(array.get(levels, i), color.new(targetColor(i), 65))
+                    label.new(bar_index, target, "T" + str.tostring(i + 1) + " ✓", style = side == 1 ? label.style_label_down : label.style_label_up, color = targetColor(i), textcolor = color.black, size = size.tiny)
+                    firstHit := firstHit or i == 0
+                    secondHit := secondHit or i == 1
+                    thirdHit := thirdHit or i == 2
+        if enableStop and not stopped
+            // Check the stop that was known before this bar before using its new extreme.
+            stopHit := side == 1 ? low <= trail : high >= trail
+            if stopHit
+                stopped := true
+                label.new(bar_index, trail, "× TSL", style = label.style_none, textcolor = stopColor, size = size.small)
+                if showStopLine
+                    line.set_extend(stopLine, extend.none)
+                    line.set_x2(stopLine, bar_index)
+            else
+                extreme := side == 1 ? math.max(extreme, high) : math.min(extreme, low)
+                float candidate = extreme - side * stopDistance(extreme)
+                trail := side == 1 ? math.max(trail, candidate) : math.min(trail, candidate)
+                if showStopLine
+                    line.set_y1(stopLine, trail)
+                    line.set_y2(stopLine, trail)
+
+plotshape(buy, "BUY", shape.triangleup, location.belowbar, bull, text = "BUY", textcolor = bull, size = size.small)
+plotshape(sell, "SELL", shape.triangledown, location.abovebar, bear, text = "SELL", textcolor = bear, size = size.small)
+plot(buy ? 1 : 0, "BUY flag", display = display.data_window)
+plot(sell ? 1 : 0, "SELL flag", display = display.data_window)
+plot(active + 1, "Method (1 Percentile, 2 Regime, 3 Z-Score, 4 Dynamic, 5 ROC, 6 MTF, 7 Hybrid)", display = display.data_window)
+plot(atr, "Base ATR", display = display.data_window)
+plot(activeWidth, "Active band width", display = display.data_window)
+plot(rsi, "Signal RSI", display = display.data_window)
+plot(macdHist, "Signal MACD histogram", display = display.data_window)
+alertcondition(buy, "Long signal", "Adaptive Supertrend long on {{ticker}} at {{close}}")
+alertcondition(sell, "Short signal", "Adaptive Supertrend short on {{ticker}} at {{close}}")
+alertcondition(alertStop and stopHit, "Trailing stop touched", "Adaptive Supertrend stop touched on {{ticker}}")
+alertcondition(alertTargets and firstHit, "Target 1 touched", "Adaptive Supertrend T1 touched on {{ticker}}")
+alertcondition(alertTargets and secondHit, "Target 2 touched", "Adaptive Supertrend T2 touched on {{ticker}}")
+alertcondition(alertTargets and thirdHit, "Target 3 touched", "Adaptive Supertrend T3 touched on {{ticker}}")
+
+panelPosition = switch panelCorner
+    "Top left" => position.top_left
+    "Bottom left" => position.bottom_left
+    "Bottom right" => position.bottom_right
+    => position.top_right
+fontSize = panelSize == "Tiny" ? size.tiny : panelSize == "Normal" ? size.normal : size.small
+var table panel = table.new(panelPosition, 5, 13, bgcolor = color.rgb(21, 28, 42), frame_color = color.rgb(53, 65, 87), frame_width = 1)
+writeCell(int col, int row, string value, color ink = color.white, color background = na) =>
+    table.cell(panel, col, row, value, text_color = ink, bgcolor = background, text_size = fontSize)
+
+fmt(float value) =>
+    na(value) ? "—" : str.tostring(value, "#.##")
+
+if barstate.isfirst
+    table.merge_cells(panel, 0, 0, 4, 0)
+if barstate.islast and showPanel
+    writeCell(0, 0, (autoEnabled ? "Auto · " : "") + array.get(names, active) + " · " + signalTiming, accent, color.rgb(34, 46, 72))
+    writeCell(0, 1, "Trend")
+    writeCell(1, 1, trend == 1 ? "Bullish" : "Bearish", trendColor)
+    writeCell(2, 1, "ATR " + fmt(atr))
+    writeCell(3, 1, regime + " · " + fmt(rank * 100) + "%")
+    writeCell(4, 1, fmt(atr > 0 ? activeWidth / atr : na) + "×")
+    writeCell(0, 2, stopped ? "Stopped" : side == 1 ? "Long" : side == -1 ? "Short" : "Flat")
+    writeCell(1, 2, "Entry " + fmt(entry))
+    writeCell(2, 2, "Stop " + fmt(trail), stopColor)
+    writeCell(3, 2, "RSI " + fmt(rsi))
+    writeCell(4, 2, macdHist >= 0 ? "MACD +" : "MACD −")
+    writeCell(0, 3, "Targets")
+    for i = 0 to 2
+        bool hit = array.get(hits, i)
+        writeCell(i + 1, 3, "T" + str.tostring(i + 1) + " " + fmt(array.get(prices, i)) + (hit ? " ✓" : ""), hit ? bull : targetColor(i))
+    writeCell(4, 3, side == 0 or stopped ? "—" : fmt((close - entry) * side) + " pts")
+    if showComparison
+        writeCell(0, 4, str.tostring(statsDays) + " days")
+        writeCell(1, 4, "Points")
+        writeCell(2, 4, "Trades")
+        writeCell(3, 4, "Win rate")
+        writeCell(4, 4, "Avg pts")
+        for i = 0 to 6
+            int count = array.get(counts, i)
+            float total = array.get(totals, i)
+            color rowBg = i == active ? color.rgb(34, 46, 72) : na
+            writeCell(0, i + 5, array.get(names, i), i == active ? accent : color.white, rowBg)
+            writeCell(1, i + 5, fmt(total), total > 0 ? bull : total < 0 ? bear : color.white, rowBg)
+            writeCell(2, i + 5, str.tostring(count), color.white, rowBg)
+            writeCell(3, i + 5, count > 0 ? fmt(100.0 * array.get(winners, i) / count) + "%" : "—", color.white, rowBg)
+            writeCell(4, i + 5, fmt(count > 0 ? total / count : na), color.white, rowBg)
+        writeCell(0, 12, "Reversal stats")
+        writeCell(1, 12, "Z " + fmt(z))
+        writeCell(2, 12, "Base " + fmt(base))
+        writeCell(3, 12, "Min trades")
+        writeCell(4, 12, str.tostring(minTrades))

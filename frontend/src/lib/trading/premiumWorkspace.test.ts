@@ -5,6 +5,7 @@ import {
   choosePremiumExpiry,
   contractParts,
   expiryClose,
+  forwardAtmStrike,
   makePremiumPair,
   migratePremiumWorkspace,
   shiftPremiumPair,
@@ -88,5 +89,19 @@ describe('premium workspace contracts', () => {
     migratePremiumWorkspace(localStorage, 'base', 'SENSEX')
     expect(localStorage.getItem('oa-trading-base-SENSEX-0-interval')).toBe('3m')
     expect(localStorage.getItem('base-0-pair')).not.toBeNull()
+  })
+})
+
+describe('forwardAtmStrike', () => {
+  const rows = [25650, 25700, 25750, 25800].map((strike) => ({
+    strike,
+    ce: { ltp: strike === 25700 ? 164 : 100 },
+    pe: { ltp: strike === 25700 ? 126 : 100 },
+  }))
+  it('moves ATM to the strike nearest the synthetic future', () => {
+    expect(forwardAtmStrike(25700, rows)).toBe(25750)
+  })
+  it('keeps the spot strike when its call or put has no price', () => {
+    expect(forwardAtmStrike(25700, [{ strike: 25700, ce: { ltp: 0 }, pe: { ltp: 5 } }])).toBe(25700)
   })
 })

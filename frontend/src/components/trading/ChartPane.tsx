@@ -1684,8 +1684,11 @@ export function ChartPane({
             />
           </Suspense>
         )}
-        <div className="pointer-events-none absolute left-3 top-1.5 z-10 flex flex-col gap-0.5">
-          <div ref={legendRef} className="text-xs font-medium text-foreground" />
+        <div className="pointer-events-none absolute left-3 right-[5.5rem] top-1.5 z-10 flex flex-col gap-0.5">
+          <div
+            ref={legendRef}
+            className="text-xs font-medium text-foreground [overflow-wrap:anywhere]"
+          />
           {sym && lotInfoText(sym, qty) && (
             <span className="text-[10px] text-muted-foreground">{lotInfoText(sym, qty)}</span>
           )}
