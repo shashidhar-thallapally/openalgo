@@ -3,6 +3,7 @@ import { useId, useState } from 'react'
 import { agentQueryKeys } from '@/api/agent'
 import {
   addEngineModel,
+  type EngineRetest,
   type EngineSnapshot,
   engineErrorMessage,
   engineQueryKeys,
@@ -10,22 +11,15 @@ import {
 } from '@/api/agentEngines'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { CHAT_ENGINES, changedSinceTestSentence, laterUpdateSentence } from '@/lib/agent/engines'
+import { formatRelative } from '@/lib/agent/relativeTime'
+import { EngineModelSelect } from './EngineModelSelect'
+import { chosenModel, ITS_DEFAULT } from './engineModelChoice'
 import { type Outcome, OutcomeLine } from './EngineOutcome'
 import { EngineSafetyTest } from './EngineSafetyTest'
 import { storeSnapshot } from './engineListing'
 import type { EngineRowState } from './engineRowState'
-
-/** The select value for the engine's own default; a model id never starts with a colon. */
-const ITS_DEFAULT = ':default'
 
 const TESTABLE: ReadonlySet<EngineRowState> = new Set(['untested', 'cannot_confine', 'ready'])
 
@@ -33,6 +27,15 @@ function Standing({ engine, state }: { engine: EngineSnapshot; state: EngineRowS
   const { title } = engine
   switch (state) {
     case 'untested':
+      if (engine.retesting) {
+        return (
+          <output className="block text-sm text-muted-foreground">
+            Testing after an update. {title} changed since its safety test, so OpenAlgo is running
+            the test again by itself. Chats on {title} wait for it: usually a minute or two, and at
+            most about six minutes.
+          </output>
+        )
+      }
       if (engine.changed_since_test) {
         return <p className="text-sm text-muted-foreground">{changedSinceTestSentence(title)}</p>
       }
@@ -59,12 +62,24 @@ function Standing({ engine, state }: { engine: EngineSnapshot; state: EngineRowS
       return (
         <p className="text-sm text-muted-foreground">
           {title} passed the safety test. An update to its program needs a new test before it
-          answers chats again.
+          answers chats again, which OpenAlgo runs by itself while "Re-test engines automatically
+          after they update" is on.
         </p>
       )
     default:
       return null
   }
+}
+
+function LastRetest({ retest }: { retest: EngineRetest | null }) {
+  if (!retest) return null
+  const when = formatRelative(new Date(retest.at * 1000).toISOString())
+  return (
+    <p className="text-xs text-muted-foreground">
+      {retest.message}
+      {when ? ` (${when})` : null}
+    </p>
+  )
 }
 
 function switchedOnNote(engine: EngineSnapshot, state: EngineRowState): string | null {
@@ -128,8 +143,6 @@ function AddAsModel({ engine }: { engine: EngineSnapshot }) {
   const selectId = useId()
   const [choice, setChoice] = useState(ITS_DEFAULT)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
-  const options = engine.models?.options ?? []
-  const listedDefault = engine.models?.default ?? null
 
   const add = useMutation({
     mutationFn: (model: string | null) => addEngineModel(engine.kind, model),
@@ -155,24 +168,12 @@ function AddAsModel({ engine }: { engine: EngineSnapshot }) {
         Model to add
       </Label>
       <div className="flex flex-wrap items-center gap-2">
-        <Select value={choice} onValueChange={setChoice}>
-          <SelectTrigger id={selectId} className="w-64 max-w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ITS_DEFAULT}>Its default model</SelectItem>
-            {options.map((model) => (
-              <SelectItem key={model.id} value={model.id}>
-                {model.id === listedDefault ? `${model.label} (default)` : model.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <EngineModelSelect engine={engine} id={selectId} value={choice} onValueChange={setChoice} />
         <Button
           type="button"
           size="sm"
           disabled={add.isPending}
-          onClick={() => add.mutate(choice === ITS_DEFAULT ? null : choice)}
+          onClick={() => add.mutate(chosenModel(choice))}
         >
           {add.isPending ? 'Adding' : 'Add as model'}
         </Button>
@@ -230,24 +231,41 @@ function ServedEngineChats({ engine, state }: EngineChatsProps) {
   return (
     <div className="space-y-3 rounded-md border border-border p-3">
       <Standing engine={engine} state={state} />
-      {testable ? (
+      {testable && !engine.retesting ? (
         <EngineSafetyTest
           engine={engine}
           again={state !== 'untested' || engine.changed_since_test}
         />
       ) : null}
+      {engine.retesting ? null : <LastRetest retest={engine.last_retest} />}
       {offersSwitch ? (
         <ChatSwitch engine={engine} ready={ready} onOutcome={setSwitchOutcome} />
       ) : null}
       {onNote ? <p className="text-xs text-muted-foreground">{onNote}</p> : null}
       <OutcomeLine outcome={switchOutcome} />
       {ready && engine.enabled ? <AddAsModel engine={engine} /> : null}
-      {testable && engine.loads_personal_instructions ? (
+      {testable ? <EngineNotes engine={engine} /> : null}
+    </div>
+  )
+}
+
+function EngineNotes({ engine }: { engine: EngineSnapshot }) {
+  return (
+    <>
+      {engine.loads_personal_instructions ? (
         <p className="text-xs text-muted-foreground">
           {engine.title} also reads your personal instructions file from its own folder on the
           machine running OpenAlgo, so what you wrote there applies to these chats too.
         </p>
       ) : null}
-    </div>
+      {engine.sandbox_blocked ? (
+        <p className="text-xs text-muted-foreground">
+          {engine.title}'s own sandbox cannot start on this server, as is usual inside Docker and on
+          Linux systems that restrict user namespaces, such as Ubuntu 23.10 and later.{' '}
+          {engine.title} runs no command unless a bot's commands allow it, and in a container they
+          run only at Full access.
+        </p>
+      ) : null}
+    </>
   )
 }

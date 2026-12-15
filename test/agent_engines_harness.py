@@ -18,19 +18,28 @@ import re
 import shlex
 import stat
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "engines"
 BIN = FIXTURES / "bin"
 SHIMS = FIXTURES / "shims"
-FAKE_NAMES = ("claude", "codex", "grok")
+FAKE_NAMES = ("claude", "codex", "grok", "opencode")
 IS_WINDOWS = os.name == "nt"
+
+#: A product deadline in a test that is not about it. On Windows a fake starts
+#: through PowerShell and then this interpreter, which a loaded CI runner has
+#: taken more than the eight seconds discovery allows. A test about a deadline
+#: sets its own small one and uses a fake that hangs; everything else waits for
+#: the answer, bounded only by pytest's own ``--timeout=120``.
+DEADLINE_NOT_UNDER_TEST_S = 60.0
 
 _FAKE_SCRIPTS = {
     "claude": ("fake_claude.py", ()),
     "codex": ("fake_codex_app_server.py", ()),
     "grok": ("fake_acp_agent.py", ("--oa-profile=grok",)),
+    "opencode": ("fake_acp_agent.py", ("--oa-profile=opencode",)),
 }
 
 
@@ -171,8 +180,10 @@ def guard_children(monkeypatch, root: Path) -> list[list[str]]:
 def isolate(
     monkeypatch, tmp_path: Path, *, fakes=FAKE_NAMES, extra_path: tuple[Path, ...] = ()
 ) -> Isolated:
-    """Point every home and search variable into ``tmp_path`` and reset discovery."""
-    from services.agent.engines import discovery, procs
+    """Point every home and search variable into ``tmp_path``, reset discovery and
+    what the safety Test and its automatic run after an update remember, and lift
+    the version, status and model-list deadlines out of the way of a slow start."""
+    from services.agent.engines import confinement, discovery, models, procs, retest, status
 
     home = tmp_path / "home"
     home.mkdir()
@@ -183,13 +194,28 @@ def isolate(
         monkeypatch.setenv(name, str(home))
     monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
     monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
-    for name in ("SHELL", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "INVOCATION_ID"):
+    for name in (
+        "SHELL",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "INVOCATION_ID",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), *(str(p) for p in extra_path)]))
     monkeypatch.setattr(discovery, "SYSTEM_FOLDERS", ())
     monkeypatch.setattr(procs, "SCRATCH_BASE", scratch)
+    monkeypatch.setattr(discovery, "VERSION_TIMEOUT_S", DEADLINE_NOT_UNDER_TEST_S)
+    monkeypatch.setattr(status, "STATUS_TIMEOUT_S", DEADLINE_NOT_UNDER_TEST_S)
+    monkeypatch.setattr(models, "MODELS_TIMEOUT_S", DEADLINE_NOT_UNDER_TEST_S)
     foreign = guard_children(monkeypatch, tmp_path)
     discovery.reset_state()
+    retest.reset_state()
+    confinement.reset_tested()
     return Isolated(root=tmp_path, home=home, bin=bin_dir, scratch=scratch, foreign=foreign)
 
 
@@ -212,9 +238,14 @@ def scratch_agent_db(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(agent_db, "db_session", session)
     monkeypatch.setattr(agent_db, "engine", engine)
     agent_settings.invalidate_cache()
+    agent_db.clear_agent_cache()
 
     def cleanup() -> None:
+        delivery = sys.modules.get("services.agent.report_delivery")
+        if delivery is not None:
+            delivery.forget_waiting()
         agent_settings.invalidate_cache()
+        agent_db.clear_agent_cache()
         session.remove()
         engine.dispose()
 
@@ -237,10 +268,14 @@ def agent_app():
 
 
 def signed_in(app, user: str):
-    """A test client whose session cookie is signed in as ``user``."""
+    """A test client whose session cookie is signed in as ``user``, stamped with the real
+    clock; only under the ``rollover_half_a_day_away`` fixture, so the daily session
+    rollover cannot end the sign-in partway through a test."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    if "SESSION_EXPIRY_TIME" not in os.environ:
+        raise RuntimeError("Sign in under the rollover_half_a_day_away fixture")
     client = app.test_client()
     with client.session_transaction() as cookie:
         cookie["logged_in"] = True
@@ -279,6 +314,21 @@ def confine(kind: str = "claude_code") -> str:
     return fingerprint
 
 
+def statuses_of(frames) -> list[tuple[str, str]]:
+    """The ``(phrase, step)`` a turn's frames show on its live line, a second apart."""
+    from services.agent.live_status import TurnStatus
+
+    seconds = iter(range(1, 1_000_000))
+    status = TurnStatus(1, clock=lambda: float(next(seconds)), publish=lambda *_: None)
+    said = []
+    for frame in frames:
+        chunk = status.observe(frame)
+        if chunk is not None:
+            payload = json.loads(chunk[len("data: ") :])
+            said.append((payload["phrase"], payload["step"]))
+    return said
+
+
 def wait_until(predicate, timeout: float = 30.0, poll: float = 0.05) -> bool:
     import time
 
@@ -288,3 +338,106 @@ def wait_until(predicate, timeout: float = 30.0, poll: float = 0.05) -> bool:
             return True
         time.sleep(poll)
     return bool(predicate())
+
+
+#: The one item ``make_picture`` in :func:`drawing_toolkit` shows.
+PICTURE = {
+    "id": "p" * 22,
+    "kind": "image",
+    "mime": "image/png",
+    "alt": "A cat",
+    "state": "ready",
+    "url": f"/agent/api/media/1/{'p' * 22}",
+    "bytes": 68,
+}
+
+
+def refusing_toolkit(said):
+    """A stand-in for the ``viz`` toolkit whose ``refuse_stub`` returns ``said``, as
+    the toolkit that refused a call returned it."""
+    from services.agent.tools.base import OpenAlgoToolkit
+
+    class Refusing(OpenAlgoToolkit):
+        def __init__(self, context):
+            super().__init__(context, name="viz", tools=[self.refuse_stub])
+
+        def refuse_stub(self, symbol: str) -> str:
+            """Refuse a stub order.
+
+            Args:
+                symbol: The symbol.
+            """
+            return said
+
+    return Refusing
+
+
+def decline_when_asked(timeout: float = 30.0) -> threading.Thread:
+    """Declines, as the trader would from the card, the first approval a call opens."""
+    from services.agent.engines import approvals
+
+    def decline() -> None:
+        if wait_until(lambda: bool(approvals.pending()), timeout):
+            (waiting,) = approvals.pending()
+            approvals.answer(
+                waiting.run_id, waiting.request_id, user_id=waiting.user_id, allow=False
+            )
+
+    thread = threading.Thread(target=decline, name="trader-declines", daemon=True)
+    thread.start()
+    return thread
+
+
+def asking_session():
+    """A bridge session for conversation 1 whose orders wait for the trader. Use
+    with ``test_agent_engines_approvals``'s ``switches`` and ``placed``."""
+    from services.agent.engines import bridge_host
+    from services.agent.tools import ToolContext
+
+    return bridge_host.open_session(
+        ToolContext(
+            api_key="k",
+            conversation_id=1,
+            user_id="trader",
+            trading_enabled=True,
+            web_search_enabled=False,
+        ),
+        ask_trader=True,
+    )
+
+
+def drawing_toolkit(drawn=None, hold=None):
+    """A stand-in for the ``viz`` toolkit: ``plot_stub`` draws a chart (for the
+    symbol ``SLOW`` it then sets the event ``drawn`` and waits for ``hold``), and
+    ``make_picture`` shows :data:`PICTURE`."""
+    from services.agent.frames import Media
+    from services.agent.tools.base import OpenAlgoToolkit
+    from services.agent.viz_sink import emit, emit_frame, sink_of
+
+    class Drawing(OpenAlgoToolkit):
+        def __init__(self, context):
+            self._sink = sink_of(context)
+            super().__init__(context, name="viz", tools=[self.plot_stub, self.make_picture])
+
+        def plot_stub(self, symbol: str) -> str:
+            """Draw a stub chart.
+
+            Args:
+                symbol: The symbol.
+            """
+            emit(self._sink, tool="plot_stub", kind="candles", spec={"s": symbol}, title=symbol)
+            if symbol == "SLOW":
+                drawn.set()
+                assert hold.wait(30)
+            return "Drew it."
+
+        def make_picture(self, prompt: str) -> str:
+            """Make a stub picture.
+
+            Args:
+                prompt: What to draw.
+            """
+            emit_frame(self._sink, tool="make_picture", frame=Media(items=(PICTURE,)))
+            return "Made it."
+
+    return Drawing

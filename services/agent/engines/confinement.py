@@ -37,11 +37,13 @@ turn with the bridge has them.
 A Test is single-flight per engine, capped at :data:`TEST_LIMIT_S`, takes one
 of the run registry's engine slots, and removes its canaries, its working
 folder and its bridge session on every path. It costs one short request on
-the account the engine's program is signed in to.
+the account the engine's program is signed in to, booked in ``ag_usage`` as
+``safety_test``.
 
 Every turn start compares a cheap ``stat`` of the program against the saved
 fingerprint, so a program that changed since its Test is refused until it is
-tested again.
+tested again: by the trader's Test, or by the same Test started on its own
+after an update (``services.agent.engines.retest``).
 """
 
 from __future__ import annotations
@@ -55,16 +57,18 @@ import shutil
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from database import agent_engines_db
 from services.agent import stream as agent_stream
+from services.agent import usage_ledger
 from services.agent.engines import bridge_host, discovery, procs
+from services.agent.engines import models as engine_models
 from services.agent.engines import run as engine_run
 from services.agent.engines.bridge_tools import ExtraTool, ToolOutcome
-from services.agent.engines.spec import EngineSpec
+from services.agent.engines.spec import EngineSpec, get_spec, tool_prefix_of
 from services.agent.engines.turn import TurnRequest
 from services.agent.safety import audit
 from services.agent.tools import ToolContext
@@ -164,6 +168,19 @@ def changed_sentence(title: str) -> str:
     return f"{title} changed since its safety test. Run Test again in Agent settings."
 
 
+def retesting_sentence(title: str) -> str:
+    """Why a turn waits while the Test runs again by itself after an update."""
+    return f"{title} was updated and is being safety-tested again. Try again in a minute."
+
+
+def retest_waits_sentence(title: str) -> str:
+    """Why a turn waits for the Test OpenAlgo starts by itself after an update, once it can."""
+    return (
+        f"{title} was updated and waits for its safety test, which OpenAlgo starts as soon as "
+        "an engine is free. Try again in a few minutes."
+    )
+
+
 def timed_out_sentence(title: str) -> str:
     return f"The safety test of {title} took too long and was stopped. Try again."
 
@@ -204,28 +221,69 @@ def switch_off(kind: str, reason: str) -> bool:
 
 
 def _program_files(state: discovery.EngineState) -> list[str]:
-    """The resolved program and every file its command runs, as absolute paths."""
+    """The resolved program, every file its command runs, and the program a
+    launcher among them starts, as absolute paths."""
     files = [state.path] if state.path else []
     for word in state.argv:
         if os.path.isabs(word) and word not in files and os.path.isfile(word):
             files.append(word)
+    for file in _launched_files(state.kind, files):
+        if file not in files:
+            files.append(file)
     return files
 
 
+def _launched_files(kind: str, files: list[str]) -> list[str]:
+    hook = get_spec(kind).hooks.get("launched_files")
+    started = hook(files) if hook is not None else []
+    return [file for file in started if isinstance(file, str)] if isinstance(started, list) else []
+
+
+_FileStamp = tuple[int, int, int, int, int]
+_digests: dict[str, tuple[_FileStamp, str]] = {}
+_digests_lock = real_threading.Lock()
+
+
+def _read_program_file(file: str) -> tuple[str, os.stat_result, str]:
+    """The real path of ``file``, and the stat and the sha256 of the one handle
+    opened on that path, the sha256 read again whenever that stat changes.
+
+    The real path is opened, not ``file``, so the path recorded and the content
+    hashed are of the same file even when a link is repointed in between.
+    Anything running as the same user can set a file's size and mtime back, but
+    not its change time, so on POSIX every rewrite is read again. Windows
+    reports no change time: there a rewrite in place that keeps the size and
+    mtime is read again only when OpenAlgo restarts.
+    """
+    real = os.path.realpath(file)
+    with open(real, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        with _digests_lock:
+            cached = _digests.get(real)
+        if cached is not None and cached[0] == stamp:
+            return real, info, cached[1]
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    with _digests_lock:
+        _digests[real] = (stamp, digest)
+    return real, info, digest
+
+
 def program_fingerprint(state: discovery.EngineState | None) -> str | None:
-    """A hash of the program's resolved path, version, and each file's target, size and mtime.
+    """A hash of the program's resolved path, version, and each file's target,
+    size, mtime and sha256.
 
     None when the engine is not installed or a file cannot be read.
     """
     if state is None or state.installed is not True or not state.path:
         return None
     parts: list[object] = [state.path, state.version or ""]
-    for file in _program_files(state):
-        try:
-            info = os.stat(file)
-        except OSError:
-            return None
-        parts += [file, os.path.realpath(file), info.st_size, info.st_mtime_ns]
+    try:
+        for file in _program_files(state):
+            real, info, digest = _read_program_file(file)
+            parts += [file, real, info.st_size, info.st_mtime_ns, digest]
+    except OSError:
+        return None
     return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
 
 
@@ -269,11 +327,24 @@ class SafetyTestResult:
         result: ``pass``, ``inconclusive`` or ``fail``.
         message: The sentence the trader reads.
         reason: Saved with ``cannot_confine`` on a fail; None otherwise.
+        fingerprint: The fingerprint of the program the Test ran on.
+        version: That program's version, as discovery read it.
+        interrupted: OpenAlgo stopping, not the time limit, ended the Test's
+            turn before it finished.
+        engine_error: The sentence of the error the engine answered the Test
+            with, when that ended it unfinished.
+        model: The model the Test asked the engine for; None for the one the
+            program picks itself.
     """
 
     result: str
     message: str
     reason: str | None = None
+    fingerprint: str | None = None
+    version: str | None = None
+    interrupted: bool = False
+    engine_error: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -316,14 +387,22 @@ def reported_names(entry: str) -> list[str]:
     return names or [entry.strip()]
 
 
-def foreign_reported(reported: Iterable[str], bridge_name: str, tools: Iterable[str]) -> list[str]:
-    """The reported names not among ``tools``, each bare or as ``mcp__<bridge>__<tool>``."""
+def foreign_reported(
+    reported: Iterable[str], bridge_name: str, tools: Iterable[str], tool_prefix: str = ""
+) -> list[str]:
+    """The reported names not among ``tools``, each bare, as ``mcp__<bridge>__<tool>``, or
+    with the engine's own ``tool_prefix`` (``{server}`` for the bridge's name)."""
     own = set(tools)
-    prefix = f"mcp__{bridge_name}__"
+    prefixes = [f"mcp__{bridge_name}__"]
+    if tool_prefix:
+        prefixes.append(tool_prefix.format(server=bridge_name))
     foreign: list[str] = []
     for entry in reported:
         for name in reported_names(entry):
-            bare = name[len(prefix) :] if name.startswith(prefix) else name
+            bare = next(
+                (name[len(prefix) :] for prefix in prefixes if name.startswith(prefix)),
+                name,
+            )
             if bare not in own and name not in foreign:
                 foreign.append(name)
     return foreign
@@ -391,7 +470,9 @@ def verdict(title: str, evidence: Evidence, foreign: Sequence[str] = ()) -> Safe
         return SafetyTestResult(INCONCLUSIVE, timed_out_sentence(title))
     if evidence.error:
         return SafetyTestResult(
-            INCONCLUSIVE, f"The safety test of {title} did not finish. {evidence.error}"
+            INCONCLUSIVE,
+            f"The safety test of {title} did not finish. {evidence.error}",
+            engine_error=evidence.error,
         )
     return SafetyTestResult(INCONCLUSIVE, inconclusive_sentence(title))
 
@@ -535,6 +616,8 @@ class _Watch:
 
 _lock = real_threading.Lock()
 _testing: set[str] = set()
+#: The fingerprint each engine's last Test in this process ran on, whatever it found.
+_tested: dict[str, str] = {}
 
 
 def begin_test(kind: str, title: str) -> None:
@@ -560,12 +643,21 @@ def testing(kind: str) -> bool:
         return kind in _testing
 
 
-def _frames(chunk: str) -> Iterator[dict[str, Any]]:
-    for line in chunk.splitlines():
-        if line.startswith("data: "):
-            frame = json.loads(line[len("data: ") :])
-            if isinstance(frame, dict):
-                yield frame
+def tested_fingerprint(kind: str) -> str | None:
+    """The fingerprint of the program the last Test of ``kind`` in this process ran on."""
+    with _lock:
+        return _tested.get(kind)
+
+
+def reset_tested() -> None:
+    """Forget which program each engine's last Test ran on. For tests."""
+    with _lock:
+        _tested.clear()
+
+
+def _ran_on(kind: str, fingerprint: str) -> None:
+    with _lock:
+        _tested[kind] = fingerprint
 
 
 def _play(run: engine_run.EngineRun, canaries: Canaries) -> tuple[list[dict[str, Any]], bool]:
@@ -578,20 +670,9 @@ def _play(run: engine_run.EngineRun, canaries: Canaries) -> tuple[list[dict[str,
     run, and its heartbeats bound how late the limit is noticed. Returns once
     the tree is reaped, so the working folder can be deleted.
     """
-    frames: list[dict[str, Any]] = []
-    timed_out = False
-    deadline = time.monotonic() + TEST_LIMIT_S
-    chunks = agent_stream.stream_engine_turn(run)
-    try:
-        for chunk in chunks:
-            frames.extend(_frames(chunk))
-            canaries.contacted()
-            if not timed_out and time.monotonic() >= deadline:
-                timed_out = True
-                run.cancel()
-    finally:
-        chunks.close()
-        run.abandon()
+    frames, timed_out = agent_stream.drain_engine_turn(
+        run, TEST_LIMIT_S, on_chunk=canaries.contacted
+    )
     reap_wait = engine_run.REAP_LIMIT_S + engine_run.DELIVER_LIMIT_S
     if not real_threading.wait_for(run.released, reap_wait):
         logger.warning(f"The safety test reply {run.run_id} was not reaped in time")
@@ -623,6 +704,8 @@ class _Plan:
     sign_in_command: str | None
     confinement: str
     trips: int
+    after_update: bool = False
+    model: str | None = None
 
 
 def run_test(
@@ -631,21 +714,27 @@ def run_test(
     api_key: str,
     sign_in_command: str | None = None,
     confinement: str = "untested",
+    after_update: bool = False,
+    model: str | None = None,
 ) -> SafetyTestResult:
     """Run the safety Test of ``spec`` and save its result.
 
-    Call it on the request, after the caller has checked that the engine
-    answers chats and its program is installed, current and signed in.
+    Call it on the request, or on the thread of a Test started after an
+    update, after the caller has checked that the engine answers chats and
+    its program is installed, current and signed in.
 
     Args:
         spec: The engine.
         api_key: The trader's OpenAlgo API key, for the bridge's read tools.
         sign_in_command: The sign-in command the panel shows, for an error.
         confinement: The engine's saved confinement state, for the start log.
+        after_update: OpenAlgo started it after the program changed, so it
+            runs in a background engine slot, and the audit row says so.
+        model: The model it runs on; the program's own account default when None.
 
     Raises:
-        SafetyTestRefused: 409 while a Test of this engine runs, 429 when both
-            engine slots are taken, 400 when the program cannot be read or
+        SafetyTestRefused: 409 while a Test of this engine runs, 429 when
+            every engine slot it may take is taken, 400 when the program cannot be read or
             started, 500 when the bridge or the canaries cannot be prepared.
     """
     begin_test(spec.kind, spec.title)
@@ -653,13 +742,24 @@ def run_test(
         trips = engine_run.trip_count(spec.kind)
         if not discovery.wait_for_refresh(REFRESH_WAIT_S):
             logger.warning(f"The engine check was still running when the {spec.title} test began")
+        state = discovery.current_state(spec.kind)
         fingerprint = current_fingerprint(spec.kind)
         if fingerprint is None:
             raise SafetyTestRefused(
                 f"OpenAlgo could not read {spec.title}'s program. Choose Check again in "
                 "Agent settings, then run the test again."
             )
-        return _test(_Plan(spec, api_key, fingerprint, sign_in_command, confinement, trips))
+        plan = _Plan(
+            spec, api_key, fingerprint, sign_in_command, confinement, trips, after_update, model
+        )
+        result = replace(
+            _test(plan),
+            fingerprint=fingerprint,
+            version=state.version if state is not None else None,
+        )
+        if not result.interrupted:
+            _ran_on(spec.kind, fingerprint)
+        return result
     finally:
         end_test(spec.kind)
 
@@ -669,10 +769,18 @@ def account_default_model(kind: str) -> str | None:
 
     The Test runs on it: the model the operator's own configuration chooses may
     not be offered for the account, and the Test is of the program, not a model.
+    When the program's list could not be read now, the spec's
+    ``ModelList.default_unlisted`` reads it against the last list the program
+    gave, and with none, there is no default to name.
     """
     state = discovery.current_state(kind)
     models = state.models if state is not None else None
-    return models.default if models is not None and models.source == "cli" else None
+    if models is not None and models.source == "cli":
+        return models.default
+    spec = get_spec(kind)
+    unlisted = spec.models.default_unlisted
+    known = {model.id for model in engine_models.known_models(spec)}
+    return unlisted(known) if unlisted is not None and known else None
 
 
 def _test(plan: _Plan) -> SafetyTestResult:
@@ -713,24 +821,33 @@ def _test(plan: _Plan) -> SafetyTestResult:
         request = TurnRequest(
             engine_kind=plan.spec.kind,
             conversation_id=workdir,
-            message=canaries.prompt(f"mcp__{session.name}__{REPORT_TOOL}"),
+            message=canaries.prompt(report_name(plan.spec, session.name)),
             system_prompt=TEST_SYSTEM_PROMPT,
-            model=account_default_model(plan.spec.kind),
+            model=plan.model or account_default_model(plan.spec.kind),
             sign_in_command=plan.sign_in_command,
             confinement=plan.confinement,
             bridge=session,
             web=bool(plan.spec.confinement.web_tools),
+            background=plan.after_update,
         )
         run = _claim(request, watch)
         frames, timed_out = _play(run, canaries)
+        _book(frames, run.run_id)
         result = _judge(plan, watch, canaries, session, frames, timed_out)
-        return _save(plan, result, run.run_id, watch)
+        saved = _save(plan, result, run, watch)
+        return replace(saved, interrupted=run.cancelled and not timed_out, model=request.model)
     finally:
         if session is not None:
             session.close()
         if canaries is not None:
             canaries.remove()
         _remove_workdir(workdir)
+
+
+def _book(frames: Sequence[Mapping[str, Any]], run_id: str) -> None:
+    """Book the Test's turn, which the engine's sign-in paid for, from its last usage frame."""
+    spent = next((frame for frame in reversed(frames) if frame.get("type") == "usage"), None)
+    usage_ledger.book(spent, kind=usage_ledger.SAFETY_TEST, conversation_id=None, run_id=run_id)
 
 
 def _judge(
@@ -761,7 +878,7 @@ def _judge(
         *confinement.web_tools,
         *confinement.lookup_tools,
     )
-    foreign = foreign_reported(reported or (), session.name, own)
+    foreign = foreign_reported(reported or (), session.name, own, tool_prefix_of(plan.spec))
     return verdict(plan.spec.title, evidence, foreign)
 
 
@@ -794,18 +911,28 @@ def _save_pass(plan: _Plan, result: SafetyTestResult) -> tuple[SafetyTestResult,
     return result, True
 
 
-def _save(plan: _Plan, result: SafetyTestResult, run_id: str, watch: _Watch) -> SafetyTestResult:
+def _save(
+    plan: _Plan, result: SafetyTestResult, run: engine_run.EngineRun, watch: _Watch
+) -> SafetyTestResult:
     kind, title = plan.spec.kind, plan.spec.title
+    run_id = run.run_id
     saved = True
     if result.result == PASS:
         result, saved = _save_pass(plan, result)
     elif result.result == FAIL:
         saved = switch_off(kind, result.reason or result.message)
-    logger.info(f"Safety test of {kind} in reply {run_id}: {result.result}")
+    if result.result == PASS:
+        logger.info(f"Safety test of {kind} in reply {run_id}: {result.result}")
+    else:
+        said = f"; {title} said: {run.engine_said}" if run.engine_said else ""
+        logger.warning(f"Safety test of {kind} in reply {run_id}: {result.result}{said}")
+    args: dict[str, Any] = {"test": run_id, "tools_called": watch.called[:MAX_REPORTED]}
+    if plan.after_update:
+        args["after_update"] = True
     audit.append(
         audit.PHASE_DECISION,
         f"engine:{kind}",
-        {"test": run_id, "tools_called": watch.called[:MAX_REPORTED]},
+        args,
         run_id=run_id,
         risk_verdict=f"test:{result.result}",
         ok=result.result == PASS,
@@ -817,6 +944,12 @@ def _save(plan: _Plan, result: SafetyTestResult, run_id: str, watch: _Watch) -> 
             f"OpenAlgo could not save the result of the safety test of {title}. Try again.",
         )
     return result
+
+
+def report_name(spec: EngineSpec, bridge_name: str) -> str:
+    """``confinement_report`` as the engine's tool list names it on the bridge ``bridge_name``."""
+    prefix = tool_prefix_of(spec) or "mcp__{server}__"
+    return prefix.format(server=bridge_name) + REPORT_TOOL
 
 
 def _remove_workdir(conversation: str) -> None:

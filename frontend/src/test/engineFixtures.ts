@@ -23,17 +23,24 @@ export function codexSnapshot(overrides: Partial<EngineSnapshot> = {}): EngineSn
     sign_in_method: 'subscription',
     confinement: 'untested',
     changed_since_test: false,
+    retesting: false,
+    last_retest: null,
     confinement_reason: null,
     loads_personal_instructions: false,
+    sandbox_blocked: false,
     reason: null,
     install_command: 'npm install -g @openai/codex',
     sign_in_kind: 'device',
     sign_in_command: null,
+    sign_out_command: null,
+    sign_in_per_provider: false,
     can_sign_out: true,
     link_hosts: ['auth.openai.com'],
     docs_url: 'https://developers.openai.com/codex/cli',
     models: null,
     models_note: null,
+    test_model: null,
+    test_note: null,
     checked_at: 1_800_000_000,
     enabled: false,
     ...overrides,
@@ -53,6 +60,27 @@ export function claudeSnapshot(overrides: Partial<EngineSnapshot> = {}): EngineS
     can_sign_out: false,
     link_hosts: [],
     docs_url: 'https://docs.claude.com/en/docs/claude-code/setup',
+    ...overrides,
+  })
+}
+
+export function opencodeSnapshot(overrides: Partial<EngineSnapshot> = {}): EngineSnapshot {
+  return codexSnapshot({
+    kind: 'opencode',
+    title: 'OpenCode',
+    path: 'C:\\Users\\trader\\AppData\\Roaming\\npm\\opencode.cmd',
+    candidates: ['C:\\Users\\trader\\AppData\\Roaming\\npm\\opencode.cmd'],
+    version: '1.19.0',
+    sign_in_method: 'free',
+    loads_personal_instructions: true,
+    install_command: 'npm install -g opencode-ai',
+    sign_in_kind: 'terminal',
+    sign_in_command: '& "C:\\Users\\trader\\AppData\\Roaming\\npm\\opencode.cmd" auth login',
+    sign_out_command: '& "C:\\Users\\trader\\AppData\\Roaming\\npm\\opencode.cmd" auth logout',
+    sign_in_per_provider: true,
+    can_sign_out: false,
+    link_hosts: [],
+    docs_url: 'https://opencode.ai/docs/',
     ...overrides,
   })
 }
@@ -80,6 +108,7 @@ export function listing(
     refreshing: false,
     run_as: null,
     command_shell: 'sh',
+    docker: null,
     ...overrides,
   }
 }
@@ -148,6 +177,7 @@ export function testOutcome(overrides: Partial<EngineTestOutcome> = {}): EngineT
   return {
     result: 'pass',
     message: 'Claude Code passed the safety test. You can turn it on for chats.',
+    model: null,
     snapshot: claudeSnapshot({ confinement: 'confined' }),
     ...overrides,
   }

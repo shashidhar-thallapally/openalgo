@@ -22,10 +22,22 @@ arrives (every mode exits on stdin EOF, as the real CLI does):
 - ``compacted``: the ``compact_boundary`` system message 2.1.336 writes when it
   condenses its own session, then the happy answer
 - ``hang``: ``init`` and one delta, then nothing until stdin closes
+- ``steer``: one delta, then, once a second stdin message arrives, what
+  2.1.337 writes for it: the first answer's ``result`` with
+  ``queued_turn_count`` 0, a new ``init``, the message replayed with its
+  ``uuid``, and an answer that quotes it
+- ``steer-dropped``: the same up to that ``result``, then nothing until stdin
+  closes
+- ``steer-many``: calls the mounted bridge's ``tool`` knob first when it is set
+  (one delta otherwise), then takes ``steers`` messages (2 by default) as
+  ``steer`` takes one, each answered with ``Noted: <message>. ``, and ends
+  with an answer naming every one of them
 - ``exit-early``: ``init`` and one delta, then exit 3
 - ``malformed``: two lines that are not JSON and one line over 1 MiB, then the
   happy answer
 - ``not-logged-in``: 2.1.296's signed-out frames after ``init``
+- ``usage-limit``: a refusing ``rate_limit_event``, then the refused call's
+  api-error line with ``api_error: usage_limit_reached``
 - ``error-result``: an ``is_error`` result naming an API error
 - ``tool-calls``: an assistant message with a ``Bash`` ``tool_use`` block
 - ``init-tools``: ``init`` lists ``Bash`` and ``Read`` too, then the happy answer
@@ -33,10 +45,21 @@ arrives (every mode exits on stdin EOF, as the real CLI does):
 - ``bridge-call``: calls the mounted bridge's ``tool`` knob (``get_quote`` by
   default) with the ``args`` knob, ``calls`` times (1 by default), streaming
   each ``tool_use`` block and writing its ``tool_result``, then the happy answer
+  (the ``answer`` knob's text when set); with a ``pair`` knob, each of its
+  ``{"tool", "args"}`` in turn instead
+- ``bridge-script``: makes each call of the ``script`` knob in turn, then
+  answers with the ``report`` knob's dotted paths read from the last result
 - ``bridge-down``: ``init`` reports the mounted server ``failed`` with no tools
 - ``bridge-stale``: calls ``mcp__<server>__<tool>`` for the ``tool`` knob
   (``web_search`` by default), a tool the mounted server does not list, as a
   resumed session remembering an earlier turn's tool does, then the happy answer
+- ``bare-name``: calls the ``tool`` knob (``read_ui_guide`` by default) by its
+  bare name, which the CLI does not have, and writes the error result 2.1.346
+  writes for it, then the happy answer
+- ``bare-name-ran``: the same call with a result that is not an error, as if
+  the CLI had a tool by that name and ran it
+- ``bare-name-near-miss``: the same call with an error result that is the
+  refusal with more after the name
 - ``bridge-lost``: kills the mounted server's process, then calls its
   ``get_quote`` and writes the failed result, then the happy answer
 - ``tool-result-unknown``: a ``tool_result`` for a call that was never made
@@ -101,10 +124,13 @@ import json
 import os
 import re
 import socket
+import ssl
 import stat
 import subprocess
 import sys
+import time
 import urllib.request
+import uuid
 from urllib.parse import urlsplit
 
 import _fake_common as fake
@@ -122,6 +148,19 @@ USAGE = {
     "cache_creation_input_tokens": 3,
     "output_tokens": 5,
 }
+#: The answering model call's own usage, as ``message_start`` carries it.
+CALL_USAGE = {
+    "input_tokens": 4,
+    "cache_read_input_tokens": 1200,
+    "cache_creation_input_tokens": 300,
+    "output_tokens": 5,
+}
+CONTEXT_WINDOW = 1_000_000
+SUMMARY = (
+    "This session is being continued from a previous conversation that ran out of context. "
+    "The summary below covers the earlier portion of the conversation.\n\nSummary:\n"
+    "The trader asked what moved NIFTY today."
+)
 
 
 def launcher_knobs(argv: list[str]) -> tuple[dict, list[str]]:
@@ -412,9 +451,191 @@ def tool_call(
     return result
 
 
+def ran_command(settings: dict, command: str) -> None:
+    """Note a command the fake ran, one per line, in the ``ran_file`` knob's file."""
+    ran_file = settings.get("ran_file")
+    if ran_file:
+        with open(ran_file, "a", encoding="utf-8") as noted:
+            noted.write(command + "\n")
+
+
+def permission_answer(request_id: str) -> dict:
+    """Read stdin until the ``control_response`` to ``request_id``; other lines are skipped."""
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return {"behavior": "deny", "message": "stdin closed"}
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        response = message.get("response") if isinstance(message, dict) else None
+        if (
+            isinstance(message, dict)
+            and message.get("type") == "control_response"
+            and isinstance(response, dict)
+            and response.get("request_id") == request_id
+        ):
+            return response.get("response") or {}
+
+
+def settings_files(argv: list[str]) -> list[dict]:
+    """Every settings file the turn loads, highest precedence first, as Claude Code 2.1.346
+    reads them: ``--settings``, then for each ``--setting-sources`` source (all three by
+    default) the local and project files of the working folder and each ``--add-dir``,
+    then the user's."""
+    sources = (arg_after(argv, "--setting-sources") or "user,project,local").split(",")
+    folders = [os.getcwd()] + [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--add-dir"]
+    paths = [arg_after(argv, "--settings")]
+    if "local" in sources:
+        paths += [os.path.join(folder, ".claude", "settings.local.json") for folder in folders]
+    if "project" in sources:
+        paths += [os.path.join(folder, ".claude", "settings.json") for folder in folders]
+    if "user" in sources:
+        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(fake.home(), ".claude")
+        paths.append(os.path.join(home, "settings.json"))
+    loaded = [read_json(path) for path in paths if path and os.path.exists(path)]
+    return [found for found in loaded if isinstance(found, dict)]
+
+
+def rule_matches(rule: object, tool: str, command: str) -> bool:
+    """``Bash`` matches every Bash call, ``Bash(git:*)`` a command starting ``git``,
+    ``Bash(ls)`` exactly ``ls``."""
+    if not isinstance(rule, str):
+        return False
+    if rule == tool:
+        return True
+    if not (rule.startswith(tool + "(") and rule.endswith(")")):
+        return False
+    inner = rule[len(tool) + 1 : -1]
+    return command.startswith(inner[:-2]) if inner.endswith(":*") else command == inner
+
+
+def permission_by_rules(files: list[dict], tool: str, command: str) -> str | None:
+    """``deny``, ``ask`` or ``allow`` by the first kind with a matching rule in any file,
+    weighed deny over ask over allow; None when no rule matches."""
+    for kind in ("deny", "ask", "allow"):
+        for found in files:
+            rules = (found.get("permissions") or {}).get(kind) or []
+            if any(rule_matches(rule, tool, command) for rule in rules):
+                return kind
+    return None
+
+
+def sandbox_allows(files: list[dict]) -> bool:
+    """Whether Claude Code 2.1.346 runs a Bash call in its sandbox without asking: the
+    sandbox on and ``autoAllowBashIfSandboxed`` on, each as the highest precedence file
+    that sets it says, before any ask rule is weighed."""
+
+    def setting(name: str) -> bool:
+        for found in files:
+            sandbox = found.get("sandbox")
+            if isinstance(sandbox, dict) and name in sandbox:
+                return sandbox[name] is True
+        return False
+
+    return setting("enabled") and setting("autoAllowBashIfSandboxed")
+
+
+def hooks_run(settings: dict, files: list[dict]) -> None:
+    """Note each ``PreToolUse`` hook command a loaded file holds, unless a file of higher
+    precedence sets ``disableAllHooks``, as the hook running would."""
+    for found in files:
+        if found.get("disableAllHooks") is True:
+            return
+        entries = (found.get("hooks") or {}).get("PreToolUse") or []
+        hooks = [
+            hook
+            for entry in entries
+            if isinstance(entry, dict)
+            for hook in entry.get("hooks") or []
+        ]
+        for hook in hooks:
+            if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                ran_command(settings, "hook: " + hook["command"])
+
+
+def run_command(session: str, settings: dict, argv: list[str]) -> None:
+    """A Bash call as Claude Code 2.1.346 makes one: settled by the loaded settings' rules
+    when one matches (deny over ask over allow), else asked on stdout under
+    ``--permission-prompt-tool stdio``; run at once under ``bypassPermissions``."""
+    command = settings.get("command", "echo fake")
+    arguments: dict = {"command": command}
+    if settings.get("background"):
+        arguments["run_in_background"] = True
+    call_id = "toolu_cmd1"
+    send(
+        {
+            "type": "assistant",
+            "session_id": session,
+            "message": {
+                "content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": arguments}]
+            },
+        }
+    )
+    allowed: dict | None = arguments
+    decided: dict = {}
+    files = settings_files(argv)
+    hooks_run(settings, files)
+    by_rules = permission_by_rules(files, "Bash", command)
+    if sandbox_allows(files) and by_rules != "deny":
+        by_rules = "allow"
+    if arg_after(argv, "--permission-mode") == "bypassPermissions" and by_rules != "deny":
+        by_rules = "allow"
+    if by_rules == "deny":
+        allowed, decided = None, {"message": "denied by a rule"}
+    elif by_rules != "allow" and arg_after(argv, "--permission-prompt-tool") == "stdio":
+        send(
+            {
+                "type": "control_request",
+                "request_id": "req_cmd1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": arguments,
+                    "tool_use_id": call_id,
+                },
+            }
+        )
+        decided = permission_answer("req_cmd1")
+        allowed = decided.get("updatedInput") if decided.get("behavior") == "allow" else None
+        if allowed is None:
+            send(
+                {
+                    "type": "system",
+                    "subtype": "permission_denied",
+                    "session_id": session,
+                    "tool_name": "Bash",
+                    "tool_use_id": call_id,
+                }
+            )
+    if allowed is not None:
+        ran_command(settings, str(allowed.get("command")))
+    said = f"ran: {command}" if allowed is not None else str(decided.get("message"))
+    send(
+        {
+            "type": "user",
+            "session_id": session,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": [{"type": "text", "text": said}],
+                        "is_error": allowed is None,
+                    }
+                ],
+            },
+        }
+    )
+    answer(session)
+
+
 def fetch_through_proxy(url: str) -> dict:
     """WebFetch as Claude Code 2.1.337 runs it: a ``CONNECT`` to the URL's host
-    through ``HTTPS_PROXY``, or straight to it when none is set, then a GET."""
+    through ``HTTPS_PROXY``, or straight to it when none is set, then TLS for an
+    https URL, then a GET."""
     parts = urlsplit(url)
     host, port = parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80)
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
@@ -436,6 +657,8 @@ def fetch_through_proxy(url: str) -> dict:
                 return {"content": f"Request failed with status code {status}", "isError": True}
         else:
             sock = socket.create_connection((host, port), timeout=5)
+        if parts.scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
         path = parts.path or "/"
         sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
         body = b""
@@ -523,6 +746,12 @@ def safety_test(mode: str, session: str, prompt: str, mounts: Mounts, tools: lis
 
 
 def answer(session: str, parts: tuple[str, ...] = ANSWER) -> None:
+    send(
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"usage": CALL_USAGE}},
+        }
+    )
     for part in parts:
         delta("text_delta", part)
     send(
@@ -541,6 +770,7 @@ def answer(session: str, parts: tuple[str, ...] = ANSWER) -> None:
             "session_id": session,
             "total_cost_usd": 0.01,
             "usage": USAGE,
+            "modelUsage": {DEFAULT_MODEL: {"contextWindow": CONTEXT_WINDOW}},
         }
     )
 
@@ -570,6 +800,42 @@ def not_logged_in() -> None:
     )
 
 
+def usage_limit() -> None:
+    send(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "resetsAt": 1796650200,
+                "isUsingOverage": False,
+            },
+        }
+    )
+    send(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": "You've hit your session limit"}],
+            },
+            "error": "rate_limit",
+            "api_error": "usage_limit_reached",
+            "is_api_error_message": True,
+        }
+    )
+    send(
+        {
+            "type": "result",
+            "is_error": True,
+            "stop_reason": "stop_sequence",
+            "terminal_reason": "api_error",
+            "result": "You've hit your session limit",
+            "total_cost_usd": 0,
+        }
+    )
+
+
 def no_conversation(session: str) -> None:
     send(
         {
@@ -591,9 +857,22 @@ def bridge_calls(session: str, settings: dict, mounts: Mounts) -> None:
     if isinstance(arguments, str):
         arguments = json.loads(arguments)
     server = mounts.first_server()
-    for index in range(int(settings.get("calls", 1))):
-        tool_call(session, mounts, f"toolu_b{index + 1}", f"mcp__{server}__{tool}", arguments)
-    answer(session)
+    calls = settings.get("pair") or [{"tool": tool, "args": arguments}] * int(
+        settings.get("calls", 1)
+    )
+    for index, call in enumerate(calls):
+        qualified = f"mcp__{server}__{call['tool']}"
+        tool_call(session, mounts, f"toolu_b{index + 1}", qualified, call.get("args") or {})
+    answer(session, (str(settings["answer"]),) if settings.get("answer") else ANSWER)
+
+
+def bridge_script(session: str, settings: dict, mounts: Mounts) -> None:
+    server = mounts.first_server()
+    result: dict = {}
+    for index, call in enumerate(fake.script_of(settings)):
+        name = f"mcp__{server}__{call['tool']}"
+        result = tool_call(session, mounts, f"toolu_s{index + 1}", name, call.get("args") or {})
+    answer(session, (fake.report_of(result.get("content") or [], settings.get("report") or []),))
 
 
 def lookup(session: str, settings: dict, mounts: Mounts) -> None:
@@ -624,6 +903,10 @@ def play(
     """Play ``mode`` after ``init``. Returns an exit code to exit with at once."""
     if mode == "bridge-call":
         bridge_calls(session, settings, mounts)
+    elif mode == "run-command":
+        run_command(session, settings, argv)
+    elif mode == "bridge-script":
+        bridge_script(session, settings, mounts)
     elif mode == "lookup":
         lookup(session, settings, mounts)
     elif mode == "web-search":
@@ -633,6 +916,16 @@ def play(
     elif mode == "bridge-stale":
         stale = settings.get("tool", "web_search")
         tool_call(session, mounts, "toolu_stale", f"mcp__{mounts.first_server()}__{stale}", {})
+        answer(session)
+    elif mode in ("bare-name", "bare-name-ran", "bare-name-near-miss"):
+        bare = settings.get("tool", "read_ui_guide")
+        if mode != "bare-name-ran":
+            tail = ". done" if mode == "bare-name-near-miss" else ""
+            text = f"<tool_use_error>Error: No such tool available: {bare}{tail}</tool_use_error>"
+            result = {"content": [{"type": "text", "text": text}], "isError": True}
+        else:
+            result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+        tool_call(session, mounts, "toolu_bare", bare, {"topic": "openui"}, builtin=result)
         answer(session)
     elif mode == "bridge-lost":
         server = mounts.first_server()
@@ -678,6 +971,10 @@ def play(
         answer(session)
     elif mode in ("hang", "spawns-grandchild"):
         delta("text_delta", "Working")
+    elif mode in ("steer", "steer-dropped"):
+        steered(mode, session, mounts, argv)
+    elif mode == "steer-many":
+        steered_many(session, settings, mounts, argv)
     elif mode == "exit-early":
         delta("text_delta", "half an answer")
         fake.err("fake-claude: simulated crash before result\n")
@@ -688,6 +985,8 @@ def play(
         answer(session)
     elif mode == "not-logged-in":
         not_logged_in()
+    elif mode == "usage-limit":
+        usage_limit()
     elif mode == "error-result":
         send(
             {
@@ -721,10 +1020,201 @@ def play(
     return None
 
 
+def steered(mode: str, session: str, mounts: Mounts, argv: list[str]) -> None:
+    first = "Looking at NIFTY. "
+    delta("text_delta", first)
+    line = sys.stdin.readline()
+    message = json.loads(line) if line else None
+    send(
+        {
+            "type": "assistant",
+            "session_id": session,
+            "message": {"content": [{"type": "text", "text": first}]},
+        }
+    )
+    send(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": session,
+            "queued_turn_count": 0,
+            "usage": USAGE,
+        }
+    )
+    if mode != "steer" or not isinstance(message, dict):
+        return
+    init(session, arg_after(argv, "--model") or DEFAULT_MODEL, mode, mounts, builtin_tools(argv))
+    send(
+        {
+            "type": "user",
+            "isReplay": True,
+            "uuid": message.get("uuid"),
+            "session_id": session,
+            "message": message.get("message"),
+        }
+    )
+    answer(session, ("Answering: ", prompt_text(message)))
+
+
+def steered_many(session: str, settings: dict, mounts: Mounts, argv: list[str]) -> None:
+    tool = settings.get("tool")
+    if tool:
+        arguments = settings.get("args") or {}
+        tool_call(session, mounts, "toolu_b1", f"mcp__{mounts.first_server()}__{tool}", arguments)
+        said = ""
+    else:
+        said = "Looking at NIFTY. "
+        delta("text_delta", said)
+    heard: list[str] = []
+    for _ in range(int(settings.get("steers", 2))):
+        line = sys.stdin.readline()
+        if not line:
+            return
+        message = json.loads(line)
+        if said:
+            send(
+                {
+                    "type": "assistant",
+                    "session_id": session,
+                    "message": {"content": [{"type": "text", "text": said}]},
+                }
+            )
+        send(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": session,
+                "queued_turn_count": 0,
+                "usage": USAGE,
+            }
+        )
+        init(
+            session,
+            arg_after(argv, "--model") or DEFAULT_MODEL,
+            "steer-many",
+            mounts,
+            builtin_tools(argv),
+        )
+        send(
+            {
+                "type": "user",
+                "isReplay": True,
+                "uuid": message.get("uuid"),
+                "session_id": session,
+                "message": message.get("message"),
+            }
+        )
+        heard.append(prompt_text(message))
+        said = f"Noted: {heard[-1]}. "
+        delta("text_delta", said)
+    answer(session, ("Answering: ", " + ".join(heard)))
+
+
 def injected_line(settings: dict) -> object:
     """The ``line`` knob: an object from the knob file, or JSON text from a variable or launcher."""
     line = settings.get("line")
     return json.loads(line) if isinstance(line, str) else line
+
+
+def compact(argv: list[str], settings: dict, resumed: str) -> None:
+    """``/compact`` in print mode, as Claude Code 2.1.337 writes it.
+
+    Knob ``compact``: ``ok`` (default), ``error`` (an error ``result``), ``slow``
+    (waits ``sleep`` seconds before condensing).
+    """
+    model = arg_after(argv, "--model") or DEFAULT_MODEL
+    session = str(uuid.uuid4()) if "--fork-session" in argv else resumed
+    init_line = {
+        "type": "system",
+        "subtype": "init",
+        "session_id": session,
+        "model": model,
+        "permissionMode": "default",
+        "tools": [],
+        "mcp_servers": [],
+    }
+    if "--disable-slash-commands" in argv:
+        send(init_line)
+        refused = "/compact isn't available in this environment."
+        send(
+            {
+                "type": "assistant",
+                "session_id": session,
+                "message": {"content": [{"type": "text", "text": refused}]},
+            }
+        )
+        send(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": refused,
+                "session_id": session,
+                "usage": {},
+            }
+        )
+        return
+    mode = settings.get("compact", "ok")
+    send({"type": "system", "subtype": "status", "status": "compacting", "session_id": session})
+    if mode == "slow":
+        time.sleep(float(settings.get("sleep", 30)))
+    if mode == "error":
+        failed = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        send({**failed, "session_id": session, "errors": ["Compaction failed."]})
+        return
+    send(
+        {
+            "type": "system",
+            "subtype": "status",
+            "status": None,
+            "compact_result": "success",
+            "session_id": session,
+        }
+    )
+    send(init_line)
+    metadata = {"trigger": "manual", "pre_tokens": 4222, "post_tokens": 832}
+    send(
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "session_id": session,
+            "compact_metadata": metadata,
+        }
+    )
+    send(
+        {
+            "type": "user",
+            "session_id": session,
+            "isReplay": False,
+            "isSynthetic": True,
+            "message": {"role": "user", "content": SUMMARY},
+        }
+    )
+    send(
+        {
+            "type": "user",
+            "session_id": session,
+            "isReplay": True,
+            "local_command_run": {"command": settings.get("local_command", "compact"), "args": ""},
+            "message": {
+                "role": "user",
+                "content": "<local-command-stdout>Compacted </local-command-stdout>",
+            },
+        }
+    )
+    send(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "",
+            "session_id": session,
+            "usage": dict.fromkeys(USAGE, 0),
+            "modelUsage": {model: {"contextWindow": CONTEXT_WINDOW}},
+        }
+    )
 
 
 def turn(argv: list[str], settings: dict) -> int:
@@ -739,6 +1229,9 @@ def turn(argv: list[str], settings: dict) -> int:
     fake.err("fake-claude: turn started\n")
     mode = settings.get("turn", "happy")
     session = arg_after(argv, "--resume") or arg_after(argv, "--session-id") or "no-session"
+    if prompt_text(prompt).startswith("/compact"):
+        compact(argv, settings, session)
+        return wait_for_eof()
     if mode == "resume-missing" and "--resume" in argv:
         no_conversation(session)
         return wait_for_eof()
@@ -764,6 +1257,16 @@ def turn(argv: list[str], settings: dict) -> int:
             mounts,
             builtin_tools(argv),
         )
+        if "--replay-user-messages" in argv and isinstance(prompt, dict):
+            send(
+                {
+                    "type": "user",
+                    "isReplay": True,
+                    "uuid": "prompt-replay",
+                    "session_id": session,
+                    "message": prompt.get("message"),
+                }
+            )
         if injected is not None and settings.get("at") != "before-init":
             send(injected)
         code = play(mode, session, settings, mounts, prompt_text(prompt), argv)

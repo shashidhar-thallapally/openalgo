@@ -17,32 +17,44 @@ Read that section before changing the area it covers.
 3. Sandbox charges come from `sandbox/charges.py` and land in the fill's own commit. [Invariants]
 4. Broker keys: `.env` first, one broker at a time, read when called. A broker login is started by the server and its answer is checked. [Invariants]
 5. A second device logging in never tears down the shared broker feed. The ZeroMQ bus: SUB binds, PUBs connect. [Invariants]
+6. Fail closed. A value that gates an order, an account or a permission and is missing, loading or unreadable refuses with a reason; a failed read is never a success, an empty list or a zero. [Code quality > Errors]
 
 **Runtime**
 
-6. Every change is correct under eventlet (the default), gthread and the dev server, and behaviour-neutral under eventlet. Use the shared helpers; no `asyncio` in request code. [Runtime Constraints]
-7. Nothing blocks, or is blocked, across the eventlet boundary. [Invariants]
-8. The gthread suite passes on Linux or WSL before every commit and pull request. [Runtime Constraints]
-9. Every session, file, socket, thread and subprocess is created the shared way; run `fd-audit` after touching one. SQLite uses `NullPool`. [Conventions, Invariants]
+7. Every change is correct under eventlet (the default), gthread and the dev server, and behaviour-neutral under eventlet. Use the shared helpers; no `asyncio` in request code. [Runtime Constraints]
+8. Nothing blocks, or is blocked, across the eventlet boundary. [Invariants]
+9. Server code is written and reviewed with the `gthread` skill. The gthread gates pass on every changed file, and the gthread suite passes on Linux or WSL before every commit and pull request. [Runtime Constraints]
+10. Every session, file, socket, thread and subprocess is created the shared way; run `fd-audit` after touching one. SQLite uses `NullPool`. [Conventions, Invariants]
 
 **Data**
 
-10. Database access goes through the ORM, and every schema change ships an idempotent migration in `upgrade/`. [Conventions]
+11. Database access goes through the ORM, and every schema change ships an idempotent migration in `upgrade/`. Nothing is deleted before its replacement is complete. [Conventions, Code quality > Errors]
 
 **Code**
 
-11. Always `uv`. Log with `get_logger(__name__)` and `logger.exception()`; never `print` or `traceback`. [Conventions]
-12. Run `uv run python scripts/lint_changed.py` before every commit: new files are formatted and pass strict Ruff and mypy, changed lines pass the base Ruff rules. [Code quality]
-13. Comments say why, not what. Every new function is typed. Catch the narrowest exception. A fix ships with a test that fails without it. [Code quality]
-14. One concern per pull request, and a change is done only when the definition of done holds. [Code quality]
+12. Always `uv`. Log with `get_logger(__name__)` and `logger.exception()`; never `print` or `traceback`. [Conventions]
+13. Run `uv run python scripts/lint_changed.py` before every commit and again before every push, follow-up and review fixes included: new files are formatted and pass strict Ruff and mypy, changed lines pass the base Ruff rules. [Code quality]
+14. Comments say why, not what. Every new function is typed. Catch the narrowest exception. A fix ships with a test that fails without it. [Code quality]
+15. A request body is a JSON object, and each field has its exact type: never coerced with `bool()`, `int()` or `str()`, and an unknown value is refused, never mapped to a default. [Code quality > Errors]
+16. A change to behaviour updates every description of it (docstrings, messages, prompts, skills, docs, changelog) in the same commit. [Code quality > Definition of done]
+17. One concern per pull request, and a change is done only when the definition of done holds. Every cubic and Codex review comment is answered before the merge. [Code quality > Pull requests]
 
 **What traders see**
 
-15. Every message names the cause and the next action, never a status code or a protocol term. [Conventions]
-16. **Sandbox** and **Live**, never "paper trading"; never "arm" on any screen. [Conventions]
-17. No icons or emoji anywhere, the PR attribution line included. [Conventions]
-18. Nothing is published without its changelog stanza. [Conventions]
-19. A new page needs its three registrations, and an architecture change updates the docs diagrams. [Architecture]
+18. Every message names the cause and the next action, never a status code or a protocol term. [Conventions]
+19. **Sandbox** and **Live**, never "paper trading"; never "arm" on any screen. [Conventions]
+20. No icons or emoji anywhere, the PR attribution line included. [Conventions]
+21. Nothing is published without its changelog stanza. [Conventions]
+22. A new page needs its three registrations, and an architecture change updates the docs diagrams. [Architecture]
+
+**Evals**
+
+23. The evals in `evals/` prove the platform is production grade. Before a pull request, run the suites of every area it touches; hard gates (security, login, math, containment, order correctness) never fail; a threshold or baseline moves only with a written reason in the same commit; an eval is never weakened to pass. [Evals]
+
+**Agent-written code**
+
+24. The code is the next agent's input: every workaround, duplicate helper or defensive fallback that lands is the pattern the next change copies. Fix the root cause; a timer, sleep, retry, broad `try` or fallback value that hides a symptom is not a fix, and no comment excuses one. [Code quality > Code is the next agent's input]
+25. A correction becomes a check: make the mistake impossible with an API or a type, else a lint rule, else a test or an eval case; a sentence here or in a skill comes last. Before a pull request, the **`production-grade`** skill reviews the whole diff. [Code quality > Code is the next agent's input]
 
 ## Overview
 
@@ -82,7 +94,11 @@ the source file in `docs/` and every reader sees the change.
 
 Detailed procedures live in `.claude/skills/` and load on demand:
 
-- **`fd-audit`** — run after any change touching DB, WebSockets/streaming, threads/executors, subprocesses, files, or sockets
+- **`gthread`**: server code is written and reviewed with this skill. Any change to Python under `blueprints/`, `services/`, `database/`, `utils/`, `restx_api/`, `broker/` or `sandbox/`, and any test that starts threads, sockets, subprocesses or servers: which shared helper for which shape, the two static gates and how to review a site honestly, tests that pass on Windows, macOS and Linux, and every past gthread CI failure by cause.
+- **`fd-audit`** — run after any change touching DB, WebSockets/streaming, threads/executors, subprocesses, files, sockets, caches or module-level registries: it checks for leaked descriptors and for unbounded memory growth
+- **`verify`**: before claiming something is fixed or safe, and before trusting a new test: run the pattern rather than read it, and break the fix to watch the test fail.
+- **`security-audit`**: the periodic security audit across backend, frontend, database, cache, routes and dependencies, producing a dated xlsx report; also before a release and after a dependency bump.
+- **`flow-builder`**: building, editing or debugging a Flow workflow (the node graph at `/flow`); the workflow JSON is validated against the real importer before it is handed over.
 - **`react-audit`**: run after any change under `frontend/src`. React Doctor (`npm run doctor` in `frontend/`, version pinned there) finds React code that compiles and passes its tests but misbehaves at runtime, and the `frontend-react-doctor` CI job fails on any error and any Bugs or Security finding. The skill holds the fixes this codebase uses (refs updated in `useInsertionEffect`, server replies through `readJsonReply`) and how to mark a false positive with its reason.
 - **`version-bump`** — releasing the platform, or bumping the pinned `openalgo` SDK (two unrelated version numbers)
 - **`broker-integration`** — adding or modifying a broker plugin
@@ -90,7 +106,10 @@ Detailed procedures live in `.claude/skills/` and load on demand:
 - **`openscript`**: writing a study or strategy in OpenScript, the language compiled by `openalgo-script` and run from `strategies/openscript/`. A third unrelated thing called an indicator: not the JavaScript chart descriptors above, and not `openalgo.ta`.
 - **`python-strategy`**: building, backtesting and rehearsing a Python strategy for the `/python` host. Writes one self-contained file to `workspace/execution/<name>/`, validates it against the host's interpreter and the installed SDK, and rehearses it as `/python` runs it with every order held back. Stops, targets and trails come from `services/risk`.
 - **`trading-chart-check`**: validating the `/trading` chart terminal for the logged-in broker across every exchange its plugin supports and every interval its timeframe menu offers: a probe for quotes, depth, live ticks, invalid and out-of-session candles (reporting any exchange it cannot sample as untested), the /trading and /historify audit rows (TR and HF, checklist sections 5.1 and 5.2), then a visual pass in Chrome. It explains "Unknown source candle boundaries", which a single history bar outside the market calendar's session (Muhurat included) causes for every interval the chart builds from that one.
+- **`review-bots`**: before merging any pull request, list the cubic and Codex review threads with `scripts/review_threads.py`, fix the valid findings with a test, answer the rest, resolve each thread, and merge once none is open.
 - **`grokbot-setup`** — understanding and running OpenAlgo inside Grok Bot on its own Linux box (start from its `references/openalgo-knowledge.md`): uv install, `.env` and broker credentials, headless start, manual or automated daily broker login (Indian brokers only), weekly upgrade, and the static IP limit for Live orders
+- **`evals-loop`**: before a release, after a phase of work, or when asked to make the platform more trustworthy. Run `python -m evals`, fix the worst failure in the product with a test (hard gates first, then correctness, then performance), add a case for every real failure, rerun and compare. Live tiers spend real money and run only when asked.
+- **`production-grade`**: before opening or updating any pull request, and whenever a reviewer corrects a mistake. Read the whole diff as its reviewer, remove what reads as slop (dead code, a second copy of a helper, defensive code for impossible states, speculative options, narrating comments, tests that cannot fail), turn each correction into a check, and put the evidence in the pull request.
 
 ## Security and Deployment Model
 
@@ -128,6 +147,30 @@ common way a change passes locally and fails on deploy. SQLite locking is also
 stricter on Windows.
 
 ### The gthread suite passes before every commit and pull request
+
+Write and review server code with the **`gthread`** skill. Its
+`references/ci-failure-patterns.md` holds every past gthread CI failure by
+cause; read it before re-running a red gthread job.
+
+The two static gates (check-then-act and sleeps) run on what you change, in
+about a second, through `scripts/lint_changed.py` and the pre-commit hook. Run
+them directly with:
+
+```bash
+uv run python scripts/gthread_gates.py path/to/changed.py ...
+```
+
+A failure prints why, the fix, and the reviewed-list line for a site that is
+safe as written. A reviewed entry that no longer matches a site fails too. In
+CI a finding fails `gthread-gates`, which scans the whole tree (`--tree`), and
+`backend-lint-changed` when it is in a file the branch changes; a stale entry
+fails both. No test reads the real reviewed lists or scans the tree, so neither
+fails a test job.
+
+The `gthread-platforms` jobs run the portable test files on Windows, macOS and
+Linux arm64. `uv run python scripts/gthread_portable.py` runs the same list with
+the same options on any OS (`--part 2/3` for one CI part, `--list` for the
+files).
 
 The `gthread-migration` CI job runs every `test/test_gthread_*.py` file under a
 real gunicorn on Linux. Most of those files skip on Windows, so a green
@@ -516,6 +559,15 @@ a defect that reversed a real position:
   anything. The run stays open and managed until the trader logs back in to
   its broker, and a login to another broker is refused while it runs
   (`broker_switch.refusal_for_login`).
+
+- **An automated run pins Live or Sandbox when it starts, and an approval
+  keeps the destination its request had.** The agent, OpenScript, Flow and the
+  scalping engine each record the destination when a run or an approval starts
+  and check it before submitting, never after the broker accepted the order.
+- **An order is checked at the size and side it actually sends.** A modify
+  meets the same per-order limits as a new order, and a smart order is checked
+  on the difference between the target and the position read just before it,
+  refused when that position cannot be read.
 
 The same shape applies wherever a stop is finalised: a stop whose exit orders
 were refused must leave the run **open and managed**, because the position is
@@ -923,7 +975,12 @@ only run against an empty table, so an existing installation keeps the old
 schema forever and the change silently never reaches the ~290k live deployments.
 
 - **Idempotent, and safe to re-run.** Check whether the change is already
-  present (`PRAGMA table_info`) and return quietly if so.
+  present with `sqlalchemy.inspect(engine).get_columns(table)` and return
+  quietly if so. `PRAGMA table_info` is SQLite-only, and a database URL such
+  as `SANDBOX_DATABASE_URL` may name PostgreSQL.
+- **A startup migration that fails stops that database being used.** It never
+  logs the error and marks the module initialised, which leaves every later
+  write failing far from the cause.
 - **Support `--status`** to report what would change without changing it.
 - **Never clobber a value the user may have customised.** Guard the update on
   the old value, so an admin who has already set their own is left alone.
@@ -1069,31 +1126,107 @@ keeps it with its own host id and renews it from then on.
 offer a model this plan cannot use, and the model test answers for one
 account.
 
+## Evals
+
+[`evals/evals.md`](evals/evals.md) defines what production grade means for
+OpenAlgo, the areas and their thresholds, and the loop. Read it before changing
+an area it covers.
+
+**Running.** From the repository root:
+
+- `uv run python -m evals` runs every hermetic suite; `--area <name>` one area's, `--suite <name>` one suite (both repeatable).
+- `--list` lists the suites with their area and tier; `--only <case ids>` and `--issue <n>` narrow a suite to some cases.
+- `--profile ci` checks budgets only; `--profile local` adds the regression limits against the committed baseline.
+- `--compare a.json b.json` sets two scorecards side by side.
+- Reports go to `evals/reports/runs/` and are not committed.
+
+**When a change comes with an eval.**
+
+- A new or changed route is classified in the security suite's route inventory.
+- A new or changed formula gets reference cases in the math suite.
+- A change on an order, websocket, cache or database hot path runs that area's performance suite locally with `--profile local` and stays within its regression threshold.
+- A bug a user reports gets a case in its area, linked to its issue.
+
+**Thresholds** live in `evals/thresholds/<suite>.json`, each with a written reason:
+
+- `gate`: every case passes; a hard gate never carries a known failure for long.
+- `tolerance`: how far a measured value may sit from its reference.
+- `budget`: a ceiling or floor on a measurement.
+- `regression`: the most a measurement may move against the committed baseline.
+- `ratchet`: a count that may only fall, toward its target; raising one takes `--raise-ratchet` and a reason, and an update that would let go of a ratchet or regression measurement takes `--drop-baseline <name>`.
+- `known_failures`: reported without failing; one that starts passing fails the run until it is removed from the list.
+
+CI runs the hermetic suites with `--profile ci` (budgets only, generous enough
+not to flake). Regression against the baseline is checked locally and nightly
+on a fixed machine.
+
 ## Code quality
 
 These rules keep the code readable for the next person and safe for the trader
 whose orders run through it. A rule a tool can check is checked by the tool named
 here; the rest are for the author and the reviewer.
 
+### Code is the next agent's input
+
+Most code here is now written by agents, and an agent writes what it finds. The
+code base is the largest input every agent reads: a workaround, a deprecated
+call, a duplicated helper or a defensive fallback that lands today is the
+pattern the next fifty changes copy. Main is kept as the example to copy.
+
+- **Fix the root cause.** A `time.sleep`, `setTimeout`, extra retry, broad
+  `try`, `or 0`, `?? []` or fallback value that makes a symptom go away is not a
+  fix; it moves the bug and teaches the next agent to do the same. When the root
+  cause cannot be fixed in this pull request, the pull request says so and an
+  issue is opened. The code does not carry the excuse.
+- **A correction becomes a check.** When a reviewer, a bot or the operator
+  corrects a mistake, prevent the kind of mistake, in this order:
+  1. make it impossible through the API or a type: one shared helper, a
+     narrower signature, a dataclass or `TypedDict` instead of a dict, an enum
+     instead of a string;
+  2. a lint rule with a message that names the right fix: Ruff `banned-api`
+     (`TID251`) in `ruff-strict.toml`, a Biome rule in `frontend/biome.json`, or
+     a gate script like `scripts/gthread_gates.py`;
+  3. a test or an eval case that fails on the mistake;
+  4. only then a sentence here or in a skill. Prose is for what needs judgment,
+     and it is the one layer nothing enforces.
+- **A ban lands with its cleanup.** The rule forbids new uses first; old uses are
+  then removed in their own commits, so no agent finds an example to copy.
+- **An API that needs nuance is wrapped once.** The raw call is used only inside
+  its wrapper (as `readJsonReply` for server replies, and the shared thread,
+  socket and subprocess helpers under **Runtime Constraints**), and a lint rule
+  bans it elsewhere where one can.
+- **One correction is not a new absolute.** Apply a review comment where it
+  applies; do not turn it into a rule for unrelated code, and do not rewrite
+  working code to match a preference.
+- **Evidence over claims.** A pull request shows how it was verified: the
+  commands and their results, a test that failed before the fix, screenshots in
+  light and dark for a screen, and a run against an isolated fixture app for
+  server behaviour (never the operator's live app or data).
+
 ### Lint what you change: scripts/lint_changed.py
 
 Run `uv run python scripts/lint_changed.py` before every commit (`--fix` formats
-and fixes new files first). CI runs it as `backend-lint-changed` on every pull
-request, and it blocks the merge.
+and fixes new files first), and again right before every push: CI runs it as
+`backend-lint-changed` on the branch as pushed, so a later edit can fail a branch
+an earlier run passed. It blocks the merge.
 
 - **A file the branch adds** is formatted, passes mypy with the `[tool.mypy]`
   settings in `pyproject.toml`, and passes `ruff-strict.toml` in full:
   no unused imports, no `print`, no `except Exception` outside a boundary, no
   function call in an argument default, no commented-out code, a type on every
   argument and on every public return, at most complexity 12, 12 branches,
-  6 arguments and 60 statements per function, and no `traceback.print_exc`,
-  `format_exc` or `print_exception`. Files under `test/` may leave arguments
+  6 arguments and 60 statements per function, no `setattr` with a constant
+  attribute name (B010: assign the attribute, or use `monkeypatch.setattr` in a
+  test), and no `traceback.print_exc`, `format_exc` or `print_exception`. Files under `test/` may leave arguments
   and returns unannotated and exceed the argument and statement limits; files
   under `scripts/` and `upgrade/` may print.
 - **A file the branch modifies** passes the base rules in `pyproject.toml` on the
   lines it changes, and stays formatted if it was formatted before. A one-line
   fix is never turned into a reformat of an old file. Formatting an old file is
   its own commit (`style: format <file>`), never mixed into a behaviour change.
+- **Every changed Python file goes through the gthread gates**
+  (`scripts/gthread_gates.py`), and both reviewed lists are checked for stale
+  entries. The gates print their own advice.
 - **A file in a folder Ruff excludes** (`db/`, `strategies/`), new or modified,
   is not linted or type-checked; the script lists each one it skips.
 - The whole-tree `ruff check .` and `ruff format --check .` jobs stay advisory
@@ -1118,7 +1251,8 @@ sake ("used to", "no longer", pull request or issue numbers: git has them), leav
 commented-out code, or draw banners. A past failure that explains why the code is
 the way it is belongs in the comment once, as the reason. When code needs a
 paragraph to explain a surprise, change the code instead: a better name, a type,
-an extracted function, one shared helper.
+an extracted function, one shared helper. A comment never explains why the right fix was
+skipped: fix it, or open an issue and say so in the pull request.
 
 ### Types
 
@@ -1157,19 +1291,59 @@ an extracted function, one shared helper.
 - Never swallow an error silently. If ignoring one is right, the comment says
   why and the code logs it at debug level.
 - Validate input once, at the boundary (route, tool or API schema); the code
-  behind it trusts the validated type.
+  behind it trusts the validated type. Read a body with
+  `request.get_json(silent=True)` and answer 400 to anything that is not a JSON
+  object before reading a field. A boolean is a JSON `true` or `false`, a
+  quantity a whole number, a price a finite positive number, an exchange or
+  product one of its listed values: never `bool(value)`, `int(value)` or a
+  default for an unknown value.
+- **Fail closed.** When a value that gates an order, an account, a permission
+  or a capability is missing, still loading, `None` or failed to read, refuse
+  or keep the restrictive path and say why. Never substitute a value that looks
+  valid: a zero, a fallback lot size, the built-in bot, "enabled", a guessed
+  window. In TypeScript, server state is loading, error or a value, and `null`
+  is never read as `true` or `false` for a gate.
+- **A failure is never a success.** A broker or service error goes back as an
+  error, including one the broker sends over HTTP 200. A failed read is never an
+  empty list or a zero (`if value is None`, never `value or 0`). A bulk action
+  (cancel all, close all, square-off) reports success only when every read and
+  every order it depends on succeeded, and lists the ones that did not. A page
+  checks a helper's result before showing success or navigating.
+- **Nothing is deleted before its replacement is complete.** Build the new rows
+  first and swap them in one transaction; a master contract download that
+  fails keeps the old symbol table and records the failure.
+- Broker numbers are parsed through one helper that returns `None` for null,
+  blank, `"-"`, NaN and infinity; a field the broker did not send is absent, not
+  zero.
+- Durations use `time.monotonic()`, and a timestamp is a timezone-aware IST
+  `datetime` before it is compared or sorted. A trading date comes from the
+  market calendar, never from server midnight or the weekday alone.
 - What a user reads follows the trader-message rule in **Conventions**.
 
 ### Tests
 
-- A bug fix ships with a test that fails without the fix.
+- A bug fix ships with a test that fails without the fix: run it against the old
+  code and watch it fail (the **`verify`** skill, rule 2).
 - A new service function, route or agent tool gets tests for the normal path and
-  for each refusal.
+  for each refusal, and for its boundaries: empty, at the limit, one past it.
+- A test can fail. A fake never returns the end state the test asserts; an
+  `all()` or `every()` runs over a list known to be non-empty; the expected
+  value is written out, never computed by the code under test; a wait is on a
+  condition or an event, never a fixed sleep.
+- New shared mutable state (a registry, a cache, a claim, a reconnect) ships a
+  race test that lands the competing call between the check and the write (see
+  **Runtime Constraints**).
 - Tests never touch a live broker account, a real `.env` or the operator's
   databases: use fixtures, temporary directories and fakes. A test that needs the
   network is skipped unless explicitly enabled.
 - A test's name states the behaviour it checks
   (`test_order_refused_when_market_closed`), not the function it calls.
+- CI runs only the test files its jobs name, so a new test file goes into a
+  pytest command in `.github/workflows/ci.yml` (`backend-test`, and
+  `gthread-platforms` when it differs by OS). `backend-lint` runs
+  `scripts/check_ci_test_files.py`, which fails while a file under `test/` is
+  in no job and not in `scripts/ci_test_files_not_run.txt`, the list of files
+  that deliberately run nowhere, each with its reason.
 
 ### Dependencies
 
@@ -1192,13 +1366,32 @@ Adding a package is a decision, and the pull request says why:
 - The description says what changed, why, how it was verified (the commands and
   their results), and what is not covered.
 
+### Review bots answer before the merge
+
+cubic (`cubic-dev-ai`) and the ChatGPT Codex connector (`chatgpt-codex-connector`)
+review every pull request, often after CI has started. Green CI is not enough to
+merge:
+
+1. After the last push, and again just before merging, list the open threads:
+   `uv run python scripts/review_threads.py <pr>`.
+2. Check each finding against the code. A valid one is fixed on the branch with a
+   test that fails without the fix; reply on the thread with the commit and
+   resolve it. One that is wrong is answered with the reason (the line that
+   already handles it) and resolved.
+3. Push, wait for CI and the bots again, and repeat until no thread is open.
+   Then merge.
+4. A kind of finding that recurs becomes a rule here or in the skill for its
+   area, as a lint rule or a test where one can catch it.
+
+The **`review-bots`** skill holds the commands and the reply wording.
+
 ### Definition of done
 
 A change is done when all of these hold, and not before:
 
 1. `uv run python scripts/lint_changed.py` passes (Ruff and mypy).
-2. The change's tests pass, and the gthread suite passes on Linux or WSL (see
-   **Runtime Constraints**).
+2. The change's tests pass, the gthread gates pass on the changed files, and the
+   gthread suite passes on Linux or WSL (see **Runtime Constraints**).
 3. If `frontend/` changed: `npm run lint`, `npm run test:run` and `npm run build`
    pass there, and the **`react-audit`** skill has run.
 4. **`fd-audit`** has run for anything that opens a file descriptor or grows a
@@ -1206,6 +1399,15 @@ A change is done when all of these hold, and not before:
    or safe.
 5. A schema change has its migration, and a change a user can see has its
    changelog stanza and docs (see **Conventions**).
+6. Every description of the old behaviour is updated in the same commit:
+   docstrings and module contracts, UI hints and error sentences, agent prompts,
+   skills, README, install docs and this file. Search for the old wording.
+   Prose names no counts, file paths or line numbers that will drift; every
+   command a doc or skill gives has been run from a clean checkout.
+7. Every cubic and Codex review thread is answered and resolved (see **Pull
+   requests**).
+8. The **`production-grade`** self-review has run on the final diff, and every
+   correction made during review became a check where one can catch it.
 
 ## Frontend build
 

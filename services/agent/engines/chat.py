@@ -1,4 +1,5 @@
-"""Engine model rows, and the Agent chat turns that run on them.
+"""Engine model rows, and the chat turns that run on them: the Agent chat's and the
+trading panel's.
 
 An engine becomes a model through "Add as model" in the Engines section: an
 ``ag_provider_model`` row whose ``provider_kind`` is ``engine`` and whose
@@ -20,8 +21,9 @@ title only.
 
 from __future__ import annotations
 
+import base64
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -30,16 +32,23 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from database import agent_db, agent_engines_db
 from database.agent_db import AgProviderModel
-from services.agent import builder, prompts
+from services.agent import builder, prompts, switches
 from services.agent import settings as agent_settings
-from services.agent.engines import bridge_host, confinement, discovery
+from services.agent import stream as agent_stream
+from services.agent.attachments import Attachment, with_text_files
+from services.agent.commands import engine as command_engine
+from services.agent.commands import prompt as command_prompt
+from services.agent.commands.engine import EngineCommands
+from services.agent.commands.levels import CLAUDE_CODE, CODEX
+from services.agent.engines import bridge_host, confinement, discovery, retest
 from services.agent.engines import run as engine_run
 from services.agent.engines.approvals import RequestKind
-from services.agent.engines.spec import EngineSpec, UnknownEngine, get_spec
-from services.agent.engines.turn import TurnRequest
-from services.agent.frames import ErrorKind
+from services.agent.engines.codex_stream import MAX_MODEL_CHARS, bounded_text
+from services.agent.engines.spec import EngineSpec, UnknownEngine, get_spec, tool_prefix_of
+from services.agent.engines.turn import TurnDocument, TurnImage, TurnRequest
+from services.agent.frames import COMPACTED_BY_ENGINE, ErrorKind
 from services.agent.safety import audit
-from services.agent.tools import ToolContext
+from services.agent.tools import CHAT_SURFACES, SURFACE_CHAT, ToolContext
 from utils import real_threading
 from utils.keyed_locks import KeyedLocks
 from utils.logging import get_logger
@@ -52,12 +61,17 @@ API_MODELS = "API models"
 ENGINE_MODEL_REFUSED = "Add an engine from Agent settings."
 CHAT_ONLY = builder.ENGINE_CHAT_ONLY
 ERROR_KIND_BUSY = "busy"
+#: The engines whose own shell the bot's command level governs.
+COMMAND_ENGINES = frozenset({CLAUDE_CODE, CODEX})
 
 #: Seconds a turn sent right after Stop waits for the previous turn's reap.
 CLAIM_WAIT_S = 10.0
 
 #: The engines that may be switched on for chats in this release.
-CHAT_ENGINES = frozenset({"claude_code", "codex"})
+CHAT_ENGINES = frozenset({"claude_code", "codex", "opencode"})
+#: The engines that read a PDF sent with the message. Codex's input takes text
+#: and images only.
+PDF_ENGINES = frozenset({"claude_code"})
 
 #: The engines whose CLI takes the composer's reasoning effort.
 TAKES_EFFORT = frozenset({"claude_code", "codex"})
@@ -66,6 +80,19 @@ TRIPWIRE_TOOL_PREFIX = "engine:"
 
 CHANGED_MEANWHILE = (
     "This conversation changed while your message was on its way. Send your message again."
+)
+
+#: Seconds a compaction may take before it is stopped. Claude Code condensed a
+#: short session in 4 s (2.1.337); a long one takes about a minute.
+# Below the 300 s proxy_read_timeout install/install.sh gives nginx, so the reply
+# beats a 504.
+COMPACT_LIMIT_S = 240.0
+NOTHING_TO_COMPACT = "There is nothing to compact yet: {title} has not answered in this chat."
+COMPACT_TOO_LONG = "{title} took too long to compact this chat. Try again in a moment."
+NOT_COMPACTED = "{title} did not compact this chat. Try again, or start a new chat."
+COMPACT_NOT_SAVED = (
+    "{title} compacted this chat, but OpenAlgo could not save the divider. Your next "
+    "message continues from the summary."
 )
 
 #: Held while a turn decides what the conversation runs on and writes it: an
@@ -211,11 +238,16 @@ def _unconfined(spec: EngineSpec, switch: agent_engines_db.EngineSwitch) -> bool
 def _changed(spec: EngineSpec, switch: agent_engines_db.EngineSwitch) -> str | None:
     """The refusal for a program that is not the one that passed the Test, or None.
 
-    A mismatch sets the engine back to ``untested``, so the panel offers the
-    Test, and records that on its model rows.
+    While the Test runs again by itself after the update, or waits for an
+    engine to be free, the turn is told to wait for it. Otherwise a mismatch
+    sets the engine back to ``untested``, so the panel offers the Test, and
+    records that on its model rows.
     """
     if confinement.fingerprint_matches(spec.kind, switch.confined_fingerprint):
         return None
+    waiting = retest.after_change(spec, switch)
+    if waiting is not None:
+        return waiting
     if agent_engines_db.mark_untested(spec.kind):
         record_engine_rows(spec)
     return confinement.changed_sentence(spec.title)
@@ -310,20 +342,95 @@ def _refusal_kind(status: int) -> str:
     return str(ErrorKind.INTERNAL if status >= 500 else ErrorKind.CONFIG)
 
 
+class _Unpicked:
+    """No model named in a safety Test request."""
+
+
+UNPICKED = _Unpicked()
+#: The model the trader last chose for each engine's safety Test; None is the
+#: engine's own default.
+_test_models: dict[str, str | None] = {}
+
+
+@dataclass(frozen=True)
+class _DefaultRefused:
+    """Why the last Test on an engine's own default did not answer, and the
+    model that default resolved to (None when the program picked it)."""
+
+    sentence: str
+    model: str | None
+
+
+_default_refused: dict[str, _DefaultRefused] = {}
+_test_choice_lock = real_threading.Lock()
+
+
+def first_added_model(kind: str) -> str | None:
+    """The model of the earliest switched-on model row added for ``kind`` that names one."""
+    for name in agent_db.enabled_model_names(ENGINE_PROVIDER_KIND):
+        target = parse_model_name(name)
+        if target is not None and target.engine_kind == kind and target.model is not None:
+            return target.model
+    return None
+
+
+def safety_test_model(kind: str) -> str | None:
+    """The model the safety Test of ``kind`` runs on: the one the trader chose for
+    it last, else the earliest model added for the engine, else None, the
+    engine's own default."""
+    with _test_choice_lock:
+        if kind in _test_models:
+            return _test_models[kind]
+    return first_added_model(kind)
+
+
+def safety_test_note(kind: str, test_model: str | None) -> str | None:
+    """Why the next Test should run on another model: it would run on the
+    engine's own default (``test_model``, from :func:`safety_test_model`, is
+    None), on which the last Test did not answer."""
+    if test_model is not None:
+        return None
+    with _test_choice_lock:
+        refused = _default_refused.get(kind)
+    if refused is None:
+        return None
+    title = get_spec(kind).title
+    ran_on = f"{title}'s own default model"
+    if refused.model is not None:
+        label = _model_options(kind).get(refused.model, refused.model)
+        ran_on = f'{ran_on}, "{bounded_text(label, MAX_MODEL_CHARS)}",'
+    return (
+        f"The last safety test ran on {ran_on} which did not answer. {refused.sentence} "
+        "Choose a model from another sign-in below, then test again."
+    )
+
+
 def run_engine_test(
-    kind: str, *, api_key: str, sign_in_command: str | None
+    kind: str,
+    *,
+    api_key: str,
+    sign_in_command: str | None,
+    after_update: bool = False,
+    model: str | None | _Unpicked = UNPICKED,
 ) -> confinement.SafetyTestResult:
     """Run the safety Test of ``kind`` and record what it means for its model rows.
+
+    The Test button and the Test started after an update both run it here.
 
     Args:
         kind: The engine kind.
         api_key: The trader's OpenAlgo API key, for the bridge's read tools.
         sign_in_command: The sign-in command Agent settings shows.
+        after_update: OpenAlgo started it after the program changed.
+        model: The model the trader chose for the Test, one the engine lists,
+            or None for its own default; kept for later Tests. Unpicked runs
+            on :func:`safety_test_model`.
 
     Raises:
         UnknownEngine: ``kind`` names no engine.
-        EngineRefusal: 400 for an engine whose chats are not in this release
-            or whose program cannot answer now, 409 while a Test of it runs,
+        EngineRefusal: 400 for an engine whose chats are not in this release,
+            whose program cannot answer now or that does not list ``model``,
+            409 while a Test of it runs,
             429 when every engine slot is taken, 500 when it could not be
             prepared.
         SQLAlchemyError: The engine's saved switch could not be read.
@@ -332,6 +439,10 @@ def run_engine_test(
     refusal = test_refusal(spec)
     if refusal is not None:
         raise EngineRefusal(refusal)
+    picked = not isinstance(model, _Unpicked)
+    if picked and model is not None and model not in _model_options(kind):
+        raise EngineRefusal(f"Choose one of the models {spec.title} lists, or its default model.")
+    chosen = model if not isinstance(model, _Unpicked) else safety_test_model(kind)
     switch = agent_engines_db.engine_switch(kind)
     try:
         result = confinement.run_test(
@@ -339,11 +450,22 @@ def run_engine_test(
             api_key=api_key,
             sign_in_command=sign_in_command,
             confinement=switch.confinement,
+            after_update=after_update,
+            model=chosen,
         )
     except confinement.SafetyTestRefused as exc:
         raise EngineRefusal(
             exc.sentence, status=exc.status, kind=_refusal_kind(exc.status)
         ) from None
+    with _test_choice_lock:
+        if picked:
+            _test_models[kind] = chosen
+        if chosen is None and result.engine_error is not None:
+            _default_refused[kind] = _DefaultRefused(result.engine_error, result.model)
+        elif chosen is None:
+            _default_refused.pop(kind, None)
+    if not after_update:
+        retest.forget_outcome(kind)
     record_engine_rows(spec)
     return result
 
@@ -359,6 +481,16 @@ def _spec_of(row: AgProviderModel) -> tuple[EngineSpec, EngineModelName]:
             f"{row.display_name} does not name an engine OpenAlgo knows. Remove it from the "
             "model list and add the engine again from Agent settings."
         ) from None
+
+
+def turn_model(spec: EngineSpec, chosen: str | None) -> str | None:
+    """The model a chat turn of ``spec`` names: ``chosen``; on the default of an
+    engine that would not choose that default itself (``ModelList.default_named``),
+    the Test's order: the earliest model added for it, else the trader's own
+    default; else None, the program's own default."""
+    if chosen is not None or not spec.models.default_named:
+        return chosen
+    return first_added_model(spec.kind) or confinement.account_default_model(spec.kind)
 
 
 def _model_options(kind: str) -> dict[str, str]:
@@ -501,6 +633,26 @@ def api_turn_refusal(conversation_id: int, model_id: Any) -> EngineRefusal | Non
     return EngineRefusal(pin_sentence(pinned.engine_kind, None), status=409, kind=ErrorKind.INPUT)
 
 
+def move_refusal(conversation_id: int, model_id: Any) -> EngineRefusal | None:
+    """The 409 for moving a conversation to ``model_id`` (None: the default model), or None.
+
+    A conversation that has had an engine turn stays on that engine, and one
+    with API-model turns stays on the API models: neither can read the
+    other's session. A routine's report or a Code routine run's output is no turn.
+
+    Raises:
+        EngineRefusal: ``model_id`` names an engine OpenAlgo does not know.
+        SQLAlchemyError: The pin could not be read.
+    """
+    row = _requested_row(model_id)
+    wanted = _spec_of(row)[0].kind if row is not None and is_engine_row(row) else None
+    pinned = agent_engines_db.conversation_engine(conversation_id)
+    current = pinned.engine_kind if pinned is not None else None
+    if current == wanted or (pinned is None and not agent_engines_db.has_turns(conversation_id)):
+        return None
+    return EngineRefusal(pin_sentence(current, wanted), status=409, kind=ErrorKind.INPUT)
+
+
 def admit_api_turn[Stored](
     conversation_id: int, model_id: Any, store_question: Callable[[], Stored]
 ) -> Stored:
@@ -517,6 +669,27 @@ def admit_api_turn[Stored](
         refusal = api_turn_refusal(conversation_id, model_id)
         if refusal is not None:
             raise refusal
+        return store_question()
+
+
+def admit_backup_turn[Stored](
+    row: AgProviderModel, conversation_id: int, store_question: Callable[[], Stored]
+) -> Stored:
+    """Pin the conversation to ``row``'s engine and store a question its backup answers.
+
+    The engine cannot take the turn, so no claim of its own pins the chat; the
+    pin keeps the chat the engine's, and its next message tries the engine again.
+
+    Raises:
+        EngineRefusal: 409 for a conversation that runs on something else.
+        SQLAlchemyError: The pin could not be read or written.
+    """
+    spec, _target = _spec_of(row)
+    with _admission.hold(conversation_id):
+        pinned = agent_engines_db.pin_conversation(conversation_id, spec.kind)
+        if pinned is None or pinned.engine_kind != spec.kind:
+            current = None if pinned is None else pinned.engine_kind
+            raise EngineRefusal(pin_sentence(current, spec.kind), status=409, kind=ErrorKind.INPUT)
         return store_question()
 
 
@@ -540,38 +713,71 @@ class EngineTurn:
     generation: int | None = None
 
 
+def file_refusal(spec: EngineSpec, files: Sequence[Attachment]) -> str | None:
+    """Why ``spec`` cannot take the message's files, or None."""
+    if spec.kind not in PDF_ENGINES and any(item.kind == "pdf" for item in files):
+        return (
+            f"{spec.title} cannot read PDF files. Ask in a Claude Code chat, or with an "
+            "API model that reads them."
+        )
+    return None
+
+
+#: How long a chat on the default row of an engine that names its default
+#: waits for discovery's first check, which reads that default.
+FIRST_CHECK_WAIT_S = 30.0
+
+
+def _await_first_check(spec: EngineSpec, target: EngineModelName) -> None:
+    if target.model is not None or not spec.models.default_named:
+        return
+    if discovery.current_state(spec.kind) is not None:
+        return
+    discovery.snapshot(discovery.saved_cli_paths(agent_db.engine_settings() or {}))
+    if not discovery.wait_for_refresh(FIRST_CHECK_WAIT_S):
+        logger.warning(f"The engine check was still running when a {spec.title} chat began")
+
+
 def check_turn(
     row: AgProviderModel,
     *,
     surface: str,
-    has_attachments: bool,
     conversation_id: int | None,
+    files: Sequence[Attachment] = (),
 ) -> EngineTurn:
     """Every refusal of an engine chat turn that comes before its claim.
 
+    On the default row of an engine that names its default, waits up to
+    :data:`FIRST_CHECK_WAIT_S` for discovery's first check, which reads it.
+
     Args:
         row: The engine row the request resolved to.
-        surface: The request's surface.
-        has_attachments: Whether the request carries any attachment.
+        surface: The request's surface: an engine answers ``chat`` and ``chart``.
         conversation_id: The existing conversation, or None for a new one.
+        files: The message's accepted attachments.
 
     Raises:
-        EngineRefusal: 400 ``input`` for another surface or an attachment;
+        EngineRefusal: 400 ``input`` for the voice surface or an attachment;
             400 ``config`` for an engine that is off, missing, outdated or
             signed out; 409 for a conversation that runs on something else.
         SQLAlchemyError: A saved switch or pin could not be read.
     """
-    if surface != "chat" or has_attachments:
+    if surface not in CHAT_SURFACES:
         raise EngineRefusal(CHAT_ONLY, kind=ErrorKind.INPUT)
     spec, target = _spec_of(row)
+    _await_first_check(spec, target)
     refusal = turn_refusal(spec)
     if refusal is not None:
-        raise EngineRefusal(refusal)
+        signed_out = refusal == _signed_out(spec)
+        raise EngineRefusal(refusal, kind=ErrorKind.SIGNED_OUT if signed_out else ErrorKind.CONFIG)
+    unreadable = file_refusal(spec, files)
+    if unreadable is not None:
+        raise EngineRefusal(unreadable, kind=ErrorKind.INPUT)
 
     pinned = None
     if conversation_id is not None:
         pinned = agent_engines_db.conversation_engine(conversation_id)
-        if pinned is None and agent_engines_db.has_messages(conversation_id):
+        if pinned is None and agent_engines_db.has_turns(conversation_id):
             raise EngineRefusal(pin_sentence(None, spec.kind), status=409, kind=ErrorKind.INPUT)
         if pinned is not None and pinned.engine_kind != spec.kind:
             raise EngineRefusal(
@@ -619,10 +825,13 @@ def forget_conversation(conversation_id: int) -> None:
 
 
 def reset_state() -> None:
-    """Forget every kept session and every delete. For tests."""
+    """Forget every kept session, every delete and the chosen Test models. For tests."""
     with _unsaved_lock:
         _unsaved.clear()
         _deleted.clear()
+    with _test_choice_lock:
+        _test_models.clear()
+        _default_refused.clear()
 
 
 def _prune_deleted(now: float) -> None:
@@ -637,16 +846,22 @@ def system_prompt(*, tools: TurnTools | None = None) -> str:
 
     Args:
         tools: The turn's bridge and the sections that teach its tools; None
-            for a turn with no tools at all.
+            for a turn with no tools at all, which is a chat turn.
     """
     return prompts.build_engine_system_prompt(
+        surface=tools.surface if tools is not None else SURFACE_CHAT,
         override=agent_settings.get_system_prompt_override(),
         max_chars=builder.DEFAULT_MAX_PROMPT_CHARS,
         read_tools=tools is not None,
         order_tools=tools is not None and tools.order_tools,
         analyzer_mode=tools is not None and tools.analyzer_mode,
+        paper=tools is not None and tools.paper,
         web=tools is not None and tools.web,
         extra_sections=tools.sections if tools is not None else (),
+        toolkits=tools.toolkits if tools is not None else None,
+        switch_lines=tools.switches.lines if tools is not None else (),
+        orders_named=tools is not None and tools.switches.orders_named,
+        tool_prefix=tools.tool_prefix if tools is not None else "",
     )
 
 
@@ -660,14 +875,29 @@ class TurnTools:
         order_tools: The bridge offers order tools, each gated by the trader.
         analyzer_mode: The platform routed orders to the sandbox when the turn
             opened.
+        paper: The turn's bot trades on paper.
         web: The engine's own web tools are on this turn.
+        toolkits: The toolkits the turn's bot may use, None for every one.
+        switches: What the prompt says about the switches that keep an
+            ability off.
+        surface: The turn's surface, ``chat`` or ``chart``.
+        tool_prefix: What the engine's tool list puts before each bridge
+            tool's name (``MissingTools.prefix``), empty when its spec does not say.
+        commands: The commands the engine's own shell may run this turn, and
+            their cards; None keeps the shell off.
     """
 
     bridge: bridge_host.BridgeSession
     sections: tuple[prompts.PromptSection, ...]
     order_tools: bool = False
     analyzer_mode: bool = False
+    paper: bool = False
     web: bool = False
+    toolkits: frozenset[str] | None = None
+    switches: builder.SwitchesTold = builder.SwitchesTold(lines=(), orders_named=False)
+    surface: str = SURFACE_CHAT
+    tool_prefix: str = ""
+    commands: EngineCommands | None = None
 
 
 def open_tools(context: ToolContext, spec: EngineSpec, *, orders: bool = True) -> TurnTools:
@@ -690,6 +920,8 @@ def open_tools(context: ToolContext, spec: EngineSpec, *, orders: bool = True) -
         EngineRefusal: 500 when the bridge could not be opened.
     """
     ask_trader = bridge_host.can_ask_trader(spec.mcp_call_timeout)
+    prefix = tool_prefix_of(spec)
+    context = switches_named(context, spec.kind)
     own_web = bool(spec.confinement.web_tools)
     web = own_web and bool(context.web_search_enabled)
     if own_web:
@@ -699,14 +931,22 @@ def open_tools(context: ToolContext, spec: EngineSpec, *, orders: bool = True) -
             context if orders else replace(context, trading_enabled=False),
             ask_trader=ask_trader,
             defer_tools=bool(spec.confinement.lookup_tools),
+            engine_defers=spec.confinement.defers_mcp_tools,
+            tool_prefix=prefix,
+            needs_progress=bridge_host.waits_only_with_progress(spec.mcp_call_timeout),
         )
     except bridge_host.BridgeUnavailable as exc:
         raise EngineRefusal(exc.sentence, status=500, kind=ErrorKind.INTERNAL) from None
     try:
         sections = tuple(builder.tool_prompt_sections(context, approvals=ask_trader))
+        told = builder.switches_told(context)
     except BaseException:
         bridge.close()
         raise
+    commands = engine_commands(context, spec.kind)
+    taught = command_prompt.section(context.commands, spec.kind) if commands else None
+    if taught is not None:
+        sections = (*sections, taught)
     order_tools = (
         any(bridge.gate(name) is RequestKind.ORDER for name in bridge.tool_names)
         if orders
@@ -717,7 +957,40 @@ def open_tools(context: ToolContext, spec: EngineSpec, *, orders: bool = True) -
         sections=sections,
         order_tools=order_tools,
         analyzer_mode=bool(context.analyzer_mode),
+        paper=context.paper,
         web=web,
+        toolkits=context.toolkits,
+        switches=told,
+        surface=context.surface,
+        tool_prefix=prefix.format(server=bridge.name),
+        commands=commands,
+    )
+
+
+def switches_named(context: ToolContext, kind: str) -> ToolContext:
+    """``context`` without the command switches on an engine they would not turn on."""
+    if kind in COMMAND_ENGINES:
+        return context
+    return replace(
+        context,
+        switches_off=context.switches_off - {switch.value for switch in switches.COMMAND_SWITCHES},
+    )
+
+
+def engine_commands(context: ToolContext, kind: str) -> EngineCommands | None:
+    """The turn's commands on an engine that runs them with its own shell, or None.
+
+    SECURITY: Grok and the other ACP engines get none: their shell is not mapped
+    to a command level, so it stays off whatever the bot's level.
+    """
+    grant = context.commands
+    if grant is None or kind not in COMMAND_ENGINES or not context.user_id:
+        return None
+    return EngineCommands(
+        grant=command_engine.engine_grant(grant, kind),
+        user_id=context.user_id,
+        conversation_id=context.conversation_id,
+        engine_kind=kind,
     )
 
 
@@ -813,11 +1086,18 @@ def claim(
     sign_in_command: str | None,
     tools: TurnTools | None = None,
     model: str | None = None,
+    files: Sequence[Attachment] = (),
+    context_lines: Sequence[str] = (),
+    background: bool = False,
 ) -> engine_run.EngineRun:
     """Claim the turn, then pin the conversation to its engine under the claim.
 
     ``model`` runs the turn on another model of the engine than the row's,
-    the quick one.
+    the quick one. ``files`` are the message's accepted attachments: a text
+    file's block joins the message and an image goes beside it.
+    ``context_lines`` join the message's RIGHT NOW block, as an API turn's do.
+    ``background`` is a turn the server started on its own, which takes a
+    background engine slot.
 
     The run owns ``tools.bridge`` once claimed; on any refusal here the bridge
     is closed.
@@ -836,7 +1116,18 @@ def claim(
     """
     bridge = tools.bridge if tools is not None else None
     try:
-        run, store = _claim(turn, conversation_id, message, effort, sign_in_command, tools, model)
+        run, store = _claim(
+            turn,
+            conversation_id,
+            message,
+            effort,
+            sign_in_command,
+            tools,
+            model,
+            files=files,
+            context_lines=context_lines,
+            background=background,
+        )
     except BaseException:
         if bridge is not None:
             bridge.close()
@@ -859,21 +1150,37 @@ def _claim(
     sign_in_command: str | None,
     tools: TurnTools | None,
     model: str | None = None,
+    *,
+    compact: bool = False,
+    files: Sequence[Attachment] = (),
+    context_lines: Sequence[str] = (),
+    background: bool = False,
 ) -> tuple[engine_run.EngineRun, _SessionStore]:
     title = turn.spec.title
     try:
         request = TurnRequest(
             engine_kind=turn.spec.kind,
             conversation_id=conversation_id,
-            message=prompts.with_turn_context(message, now=datetime.now(builder.IST)),
+            message=""
+            if compact
+            else prompts.with_turn_context(
+                with_text_files(message, files),
+                now=datetime.now(builder.IST),
+                extra_lines=context_lines,
+            ),
+            images=images_of(files),
+            documents=_documents(files),
             system_prompt=system_prompt(tools=tools),
-            model=model or turn.target.model,
+            model=model or turn_model(turn.spec, turn.target.model),
             effort=effort,
             session_id=turn.session_id,
             sign_in_command=sign_in_command,
             confinement=turn.confinement,
             bridge=tools.bridge if tools is not None else None,
             web=tools is not None and tools.web,
+            compact=compact,
+            background=background,
+            commands=None if compact or tools is None else tools.commands,
         )
     except ValueError:
         raise EngineRefusal(
@@ -889,6 +1196,103 @@ def _claim(
     except engine_run.TurnRefused as exc:
         raise EngineRefusal(exc.sentence, status=exc.status_code, kind=ERROR_KIND_BUSY) from None
     return run, store
+
+
+@dataclass(frozen=True)
+class Compacted:
+    """How a compaction the trader asked for ended.
+
+    Attributes:
+        row: The ``compaction`` row stored for the divider, or None.
+        sentence: Why there is no row, for the trader; empty with one.
+    """
+
+    row: dict | None
+    sentence: str = ""
+
+
+def compact_now(
+    row: AgProviderModel, conversation_id: int, *, sign_in_command: str | None
+) -> Compacted:
+    """Have the conversation's engine condense its session now, and store the divider.
+
+    Claude Code writes the summary into a fork of the session, which the chat
+    resumes from once the run ends cleanly after the fork's ``compact_boundary``;
+    Codex condenses its thread in place (``thread/compact/start``). The run is claimed like a
+    chat turn, so no answer runs beside it, and holds the conversation until the
+    divider is stored, so it lands before the next question.
+
+    Runs on the request's greenlet or thread for up to :data:`COMPACT_LIMIT_S`.
+
+    Raises:
+        EngineRefusal: As :func:`check_turn`; 409 for a chat the engine has not
+            answered yet, a busy one, or one edited meanwhile; 429 when every
+            engine slot is taken.
+        SQLAlchemyError: The pin could not be read or written.
+    """
+    turn = check_turn(row, surface=SURFACE_CHAT, conversation_id=conversation_id)
+    title = turn.spec.title
+    if turn.session_id is None:
+        raise EngineRefusal(
+            NOTHING_TO_COMPACT.format(title=title), status=409, kind=ErrorKind.INPUT
+        )
+    run, store = _claim(turn, conversation_id, "", None, sign_in_command, None, compact=True)
+    try:
+        store.generation = _pin(turn, conversation_id)
+    except BaseException:
+        run.abandon()
+        raise
+    _store_unsaved(conversation_id, store.generation)
+    frames, timed_out = agent_stream.drain_engine_turn(run, COMPACT_LIMIT_S)
+    try:
+        return _compacted(conversation_id, title, frames, timed_out)
+    finally:
+        run.recorded()
+        reap_wait = engine_run.REAP_LIMIT_S + engine_run.DELIVER_LIMIT_S
+        if not real_threading.wait_for(run.released, reap_wait):
+            logger.warning("The compaction %s was not reaped in time", run.run_id)
+
+
+def _compacted(
+    conversation_id: int, title: str, frames: list[dict[str, Any]], timed_out: bool
+) -> Compacted:
+    if timed_out:
+        return Compacted(None, COMPACT_TOO_LONG.format(title=title))
+    for frame in frames:
+        message = frame.get("message")
+        if frame.get("type") == "error" and isinstance(message, str) and message.strip():
+            return Compacted(None, message)
+    if not any(frame.get("type") == "compaction" for frame in frames):
+        return Compacted(None, NOT_COMPACTED.format(title=title))
+    stored, error = agent_db.add_message(
+        conversation_id,
+        "compaction",
+        "",
+        notices=[{"type": "compaction", "by": COMPACTED_BY_ENGINE}],
+    )
+    if stored is None:
+        logger.warning(
+            "Could not store the compaction of conversation %s: %s", conversation_id, error
+        )
+        return Compacted(None, COMPACT_NOT_SAVED.format(title=title))
+    return Compacted(stored)
+
+
+def images_of(files: Sequence[Attachment]) -> tuple[TurnImage, ...]:
+    """The pictures among ``files``, as an engine takes them."""
+    return tuple(
+        TurnImage(item.mime, base64.b64encode(item.data).decode("ascii"))
+        for item in files
+        if item.kind == "image"
+    )
+
+
+def _documents(files: Sequence[Attachment]) -> tuple[TurnDocument, ...]:
+    return tuple(
+        TurnDocument(item.name, item.mime, base64.b64encode(item.data).decode("ascii"))
+        for item in files
+        if item.kind == "pdf"
+    )
 
 
 def _pin(turn: EngineTurn, conversation_id: int) -> int:

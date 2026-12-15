@@ -30,13 +30,18 @@ import pytest
 from agent_engines_harness import (
     IS_WINDOWS,
     PROVIDER_KEYS,
+    asking_session,
     bound_marker_walk,
     calls,
+    decline_when_asked,
     isolate,
+    refusing_toolkit,
     sample_env_names,
     set_knobs,
+    statuses_of,
     wait_until,
 )
+from test_agent_engines_approvals import placed, switches  # noqa: F401
 
 from services.agent import prompts
 from services.agent import stream as agent_stream
@@ -56,8 +61,8 @@ from services.agent.engines.run import (
     breach_sentence,
     kept_off_sentence,
 )
-from services.agent.engines.turn import TurnRequest
-from services.agent.frames import Error, ToolEnd, ToolStart
+from services.agent.engines.turn import TurnImage, TurnRequest
+from services.agent.frames import Error, ToolEnd, ToolStart, Usage
 from utils import stream_registry
 
 MESSAGE = "What moved NIFTY today?"
@@ -112,6 +117,16 @@ def request(conversation_id: int | str = 1, **fields) -> TurnRequest:
         user_message_id=7,
         **fields,
     )
+
+
+def test_a_compaction_resumes_a_session_and_has_no_tools():
+    assert request(session_id="s-1", compact=True).compact
+    with pytest.raises(ValueError):
+        request(compact=True)
+    with pytest.raises(ValueError):
+        request(session_id="s-1", compact=True, web=True)
+    with pytest.raises(ValueError):
+        request(session_id="s-1", compact=True, images=(TurnImage("image/png", "AA=="),))
 
 
 def parse(chunks: list[str]) -> list[dict]:
@@ -204,6 +219,60 @@ class TestFrames:
         assert usage["model"] == "claude-sonnet-5-5"
         assert done["reason"] == "stop"
 
+    def test_the_usage_holds_the_answering_calls_context_and_the_reported_window(self, engines):
+        frames, _ = play(request())
+
+        usage = next(frame for frame in frames if frame["type"] == "usage")
+        assert (usage["context_tokens"], usage["context_window"]) == (1509, 1_000_000)
+
+    def test_the_context_is_the_newest_calls_and_the_window_the_turns_models(self):
+        stream = ClaudeStream(SPEC, request())
+
+        def started(usage: dict) -> dict:
+            return {
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"usage": usage}},
+            }
+
+        lines = [
+            {
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-opus-5-5",
+                "tools": [],
+                "mcp_servers": [],
+            },
+            started({"input_tokens": 9, "cache_read_input_tokens": 9000, "output_tokens": 1}),
+            started(
+                {
+                    "input_tokens": 3,
+                    "cache_read_input_tokens": 9100,
+                    "cache_creation_input_tokens": 400,
+                    "output_tokens": 1,
+                }
+            ),
+            {
+                "type": "stream_event",
+                "event": {"type": "message_delta", "usage": {"output_tokens": 70}},
+            },
+            {
+                "type": "result",
+                "is_error": False,
+                "usage": {"input_tokens": 12, "output_tokens": 71},
+                "modelUsage": {
+                    "claude-haiku-5-5": {"contextWindow": 200_000},
+                    "claude-opus-5-5": {"contextWindow": 1_000_000},
+                },
+            },
+        ]
+
+        frames = [
+            frame for line in lines for frame in stream.on_line(json.dumps(line).encode()).frames
+        ]
+
+        (usage,) = [frame for frame in frames if isinstance(frame, Usage)]
+        assert (usage.context_tokens, usage.context_window) == (3 + 9100 + 400 + 70, 1_000_000)
+
     def test_stream_mode_delivers_every_delta_in_order(self, engines):
         set_knobs(engines.home, "claude", turn="stream", deltas=500)
         frames, _ = play(request())
@@ -255,14 +324,27 @@ class TestFrames:
         assert len(long_line) == 1
         assert any("not a JSON object" in r.getMessage() for r in caplog.records)
 
-    def test_not_signed_in_is_a_config_error_naming_the_sign_in_command(self, engines):
+    def test_not_signed_in_is_a_signed_out_error_naming_the_sign_in_command(self, engines):
         set_knobs(engines.home, "claude", turn="not-logged-in")
         command = "/opt/tools/claude auth login"
         frames, _ = play(request(sign_in_command=command))
 
         assert kinds(frames) == ["start", "error", "done"]
-        assert frames[1]["kind"] == "config"
+        assert frames[1]["kind"] == "signed_out"
         assert command in frames[1]["message"] and "Agent settings" in frames[1]["message"]
+        assert frames[2]["reason"] == "incomplete"
+
+    def test_a_usage_limit_is_its_own_error_with_the_reset_time(self, engines):
+        set_knobs(engines.home, "claude", turn="usage-limit")
+
+        frames, _ = play(request())
+
+        assert kinds(frames) == ["start", "error", "done"]
+        assert frames[1]["kind"] == "limit"
+        assert frames[1]["message"] == (
+            "Claude Code has reached its plan's usage limit, so it cannot answer now. "
+            "It resets at 19:00 IST on 07 Dec."
+        )
         assert frames[2]["reason"] == "incomplete"
 
     def test_without_a_shown_command_the_error_names_claude_auth_login(self, engines):
@@ -650,6 +732,56 @@ class TestConfinement:
         assert step.violation is not None and step.violation.reason == reason
         assert not step.frames
 
+    def test_a_message_that_ran_a_local_command_trips_it(self):
+        stream = self._stream()
+        assert stream.on_line(self._init()).violation is None
+        ran = {
+            "type": "user",
+            "isReplay": True,
+            "local_command_run": {"command": "compact", "args": ""},
+            "message": {"content": "<local-command-stdout>Compacted </local-command-stdout>"},
+        }
+
+        step = stream.on_line(self._line(ran))
+
+        assert step.violation is not None and step.violation.reason == "local_command"
+        assert step.violation.names == ("compact",)
+
+    def test_a_compaction_runs_its_own_compact_and_moves_to_the_fork_when_it_ends(self):
+        stream = ClaudeStream(SPEC, request(session_id="s-1", compact=True))
+        compacted = {"type": "system", "subtype": "compact_boundary", "session_id": "fork-1"}
+        ran = {
+            "type": "user",
+            "isReplay": True,
+            "local_command_run": {"command": "compact", "args": ""},
+            "message": {"content": "<local-command-stdout>Compacted </local-command-stdout>"},
+        }
+        result = {"type": "result", "is_error": False, "result": "", "usage": {}}
+
+        steps = [
+            stream.on_line(line)
+            for line in (self._init(session_id="fork-1"), self._line(compacted), self._line(ran))
+        ]
+        end = stream.on_line(self._line(result))
+
+        assert all(step.violation is None and step.session_id is None for step in steps)
+        assert [frame.FRAME_TYPE for frame in steps[1].frames] == ["compaction"]
+        assert end.finished and end.session_id == "fork-1"
+
+    def test_a_compaction_that_never_condensed_keeps_the_session(self):
+        stream = ClaudeStream(SPEC, request(session_id="s-1", compact=True))
+        refused = {
+            "type": "result",
+            "is_error": False,
+            "result": "/compact isn't available in this environment.",
+            "usage": {},
+        }
+
+        assert stream.on_line(self._init(session_id="fork-1")).session_id is None
+        end = stream.on_line(self._line(refused))
+
+        assert end.finished and end.session_id is None
+
     def test_a_hook_event_before_init_trips_it_too(self):
         step = self._stream().on_line(
             self._line({"type": "system", "subtype": "hook_started", "hook_name": "SessionStart"})
@@ -869,6 +1001,28 @@ def child_pids(pid: int | None) -> list[int]:
         return [child.pid for child in psutil.Process(pid).children(recursive=True)]
     except psutil.NoSuchProcess:
         return []
+
+
+class TestLiveStatus:
+    """What Claude Code's own frames put on the live line under the answer."""
+
+    def test_its_thinking_is_the_phrase(self, engines):
+        set_knobs(engines.home, "claude", turn="reasoning")
+
+        frames, _ = play(request())
+
+        assert ("Thinking it through", "thinking") in statuses_of(frames)
+
+    def test_a_bridge_call_is_said_from_its_arguments(self, engines, mounted):
+        set_knobs(
+            engines.home, "claude", turn="bridge-call", args={"symbol": "INFY", "exchange": "NSE"}
+        )
+
+        frames, _run = play(request(bridge=mounted))
+
+        said = statuses_of(frames)
+        assert said[0] == ("Checking the INFY price", "prices")
+        assert all("get_quote" not in phrase for phrase, _step in said)
 
 
 class TestBridgeExits:
@@ -1744,3 +1898,64 @@ def test_each_engine_module_imports_on_its_own(module):
     )
 
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+@pytest.fixture
+def refusing(monkeypatch):
+    """The ``viz`` toolkit swapped for one whose ``refuse_stub`` returns the real
+    broker rejection of an order; request it before ``mounted``."""
+    pytest.importorskip("agno")
+    from test_agent_failed_actions import broker_rejection
+
+    from services.agent.tools import TOOLKITS
+
+    said = broker_rejection(monkeypatch)
+    spec = next(spec for spec in TOOLKITS if spec.key == "viz")
+    monkeypatch.setattr(spec, "cls", refusing_toolkit(said))
+    return said
+
+
+def test_a_refused_call_keeps_the_servers_mark_through_the_cli_and_the_bridge(
+    engines, refusing, mounted
+):
+    from test_agent_failed_actions import BROKER_SAID
+
+    set_knobs(
+        engines.home, "claude", turn="bridge-call", tool="refuse_stub", args={"symbol": "SBIN"}
+    )
+
+    frames, _ = play(request(bridge=mounted))
+
+    (end,) = [frame for frame in frames if frame["type"] == "tool_end"]
+    assert end["name"] == "refuse_stub" and end["ok"] is True
+    assert end["failed"] is True and BROKER_SAID.rstrip(".") in end["reason"]
+
+
+@pytest.fixture
+def asking(engines, switches, placed):  # noqa: F811
+    """A bridge session whose orders wait for the trader, the order toolkit stubbed."""
+    from services.agent.engines import approvals, bridge_host
+
+    approvals.reset_state()
+    bridge_host.stop()
+    session = asking_session()
+    yield session
+    session.close()
+    bridge_host.stop()
+    approvals.reset_state()
+
+
+def test_a_declined_order_is_the_traders_choice_not_a_failure(engines, asking, placed):  # noqa: F811
+    from test_agent_engines_approvals import ORDER
+
+    set_knobs(engines.home, "claude", turn="bridge-call", tool="place_order", args=ORDER)
+    trader = decline_when_asked()
+
+    frames, _ = play(request(bridge=asking))
+    trader.join(30)
+
+    resolved = [frame for frame in frames if frame["type"] == "engine_request_resolved"]
+    assert [(frame["decision"], frame["source"]) for frame in resolved] == [("deny", "user")]
+    (end,) = [frame for frame in frames if frame["type"] == "tool_end"]
+    assert end["name"] == "place_order" and end["ok"] is False and placed == []
+    assert end["declined"] is True and end["failed"] is False and end["reason"] is None

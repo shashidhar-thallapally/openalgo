@@ -7,7 +7,6 @@ database modules read their URLs, the log folder and the pepper at import.
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import threading
 import time
@@ -21,29 +20,19 @@ from evals.trading.score import Turn
 
 USER = "benchmark"
 API = "/agent/api"
+#: The kind of a ``show_data`` view's frame (``services.agent.data_shapes.VIEW_KIND``).
+VIEW_KIND = "data_view"
 
 
-def prepare(root: Path) -> None:
-    """Point every database, log, vault and key OpenAlgo reads into ``root``."""
-    root.mkdir(parents=True, exist_ok=True)
-    for name, file in (
-        ("DATABASE_URL", "openalgo.db"),
-        ("SANDBOX_DATABASE_URL", "sandbox.db"),
-        ("LOGS_DATABASE_URL", "logs.db"),
-        ("LATENCY_DATABASE_URL", "latency.db"),
-    ):
-        os.environ[name] = f"sqlite:///{(root / file).as_posix()}"
-    os.environ["LOG_DIR"] = str(root / "log")
-    os.environ["AGENT_VAULT_STORE"] = "file"
-    os.environ["AGENT_VAULT_DIR"] = str(root / "vault")
-    os.environ["API_KEY_PEPPER"] = secrets.token_hex(32)
-    os.environ["FERNET_SALT"] = secrets.token_hex(16)
-    os.environ["LITELLM_LOG"] = "ERROR"
+def prepare(root: Path, *, network: bool = False) -> None:
+    """Point every database, log, vault and key OpenAlgo reads into ``root``.
 
-    import utils.broker_keys as broker_keys
+    The network stays closed but for loopback unless ``network`` is True, as a
+    live run needs to reach its model.
+    """
+    from evals.common.world import prepare as prepare_scratch
 
-    broker_keys.env_file_path = lambda: root / "no-env-file"
-    broker_keys._STARTUP_VALUES = dict.fromkeys(broker_keys.ENV_VARS.values())
+    prepare_scratch(root, network=network)
 
 
 class World:
@@ -93,6 +82,24 @@ class World:
         if response.status_code >= 400:
             raise RuntimeError(f"{method.upper()} {path}: {response.status_code} {payload}")
         return payload
+
+    def serve_connectors(self) -> None:
+        """Switch connectors on, with NSE and a custom research server answering in process."""
+        from evals.trading import connectors
+        from services.agent import settings as agent_settings
+        from services.agent.mcp import client as mcp_client
+        from services.agent.mcp import registry
+
+        mcp_client._shared_post = connectors.post
+        mcp_client._checked_post = connectors.post
+        mcp_client.reset_clients()
+        agent_settings.update({agent_settings.KEY_MCP_ENABLED: True})
+        agent_settings.invalidate_cache()
+        key = connectors.RESEARCH["key"]
+        self._call("post", "/mcp/servers", connectors.RESEARCH)
+        self._call("post", "/mcp/test", {"server": key})
+        self._call("patch", f"/mcp/servers/{key}", {"enabled": True})
+        registry.invalidate()
 
     def add_api_model(
         self, kind: str, model: str, key: str | None, base_url: str | None = None
@@ -234,6 +241,8 @@ class World:
             turn.cached_tokens = int(frame.get("cached_tokens") or 0)
             turn.cost_usd = frame.get("cost_usd")
             turn.ttft_ms = frame.get("ttft_ms")
+        elif kind == "viz" and frame.get("kind") == VIEW_KIND:
+            turn.views.append({**(frame.get("spec") or {}), "title": frame.get("title", "")})
         elif kind == "quick_model":
             turn.quick_model = str(frame.get("model"))
         elif kind == "error":

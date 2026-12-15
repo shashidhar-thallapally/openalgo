@@ -2,10 +2,16 @@
 
 The chat route calls :func:`claim_turn` before it stores the question and
 opens the stream: that is where a busy conversation (409), full engine slots
-(429) or a missing engine (409) is refused. ``stream.stream_engine_turn(run)``
-then starts the run and drains it as SSE. The route wires ``run.abandon`` to
-the response's close, so a claim whose stream never started is still released,
-and ``run.recorded`` to the end of the stream, after the turn is stored.
+(429) or a missing engine (409) is refused. The trader's turns share
+:data:`MAX_ENGINE_PROCESSES` slots; a turn the server started on its own
+(``TurnRequest.background``) takes one of the background run queue's engine
+slots instead (``run_queue.MAX_ENGINE_TURNS_PER_KIND`` per engine and
+``run_queue.MAX_ENGINE_TURNS`` in all), so neither kind ever takes the
+other's. ``stream.stream_engine_turn(run)``
+then starts the run and drains it as SSE, read to its end on the server (see
+``services/agent/live_turns.py``). The route wires ``run.cancel(page_left=True)``
+to the turn being given up, when nobody is left following a turn that needs
+them, and ``run.recorded`` to the end of the stream, after the turn is stored.
 
 Each started run has two real threads:
 
@@ -43,7 +49,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from services.agent import run_queue
 from services.agent.engines import discovery, egress, procs
+from services.agent.engines.acp.core import AcpStream
+from services.agent.engines.acp.launch import AcpLaunch
 from services.agent.engines.claude_stream import ClaudeStream
 from services.agent.engines.codex_stream import CodexStream
 from services.agent.engines.lines import LineReader, OutputOverflow
@@ -51,6 +60,7 @@ from services.agent.engines.spec import EngineSpec, get_spec
 from services.agent.engines.turn import (
     PumpHandle,
     Step,
+    TurnImage,
     TurnProtocol,
     TurnRequest,
     Violation,
@@ -89,6 +99,9 @@ FEED_JOIN_S = 5.0
 STOP_ALL_WAIT_S = 20.0
 #: How long a stopped turn waits for the CLI to end it after the protocol's interrupt.
 INTERRUPT_GRACE_S = 0.75
+
+#: How long a page's message waits for the turn's reader to hand it to the CLI.
+STEER_WAIT_S = 2.0
 #: Processes one turn may start: the first, and one relaunch the protocol asks for.
 MAX_LAUNCHES = 2
 
@@ -101,6 +114,22 @@ TURN_TOO_LONG = "This reply ran past 15 minutes and was stopped."
 PAGE_STALLED = (
     "The page stopped reading this reply, so OpenAlgo stopped it. Send your message again."
 )
+#: Seconds between two reads of a turn's memory, for a spec with ``memory_cap_mb``.
+MEMORY_CHECK_S = 2.0
+
+
+def memory_sentence(title: str, cap_mb: int) -> str:
+    return (
+        f"{title} used more than {cap_mb / 1024:g} GB of memory, so OpenAlgo stopped this reply "
+        "to keep the machine responsive. Try again, or choose another model."
+    )
+
+
+def memory_unread_sentence(title: str) -> str:
+    return (
+        f"OpenAlgo could not read how much memory {title} was using, so it stopped this reply. "
+        "Try again."
+    )
 
 
 def breach_sentence(title: str) -> str:
@@ -132,7 +161,8 @@ class ConversationBusy(TurnRefused):
 
 
 class EngineSlotsFull(TurnRefused):
-    """:data:`MAX_ENGINE_PROCESSES` turns are running or being reaped."""
+    """Every engine slot of the turn's kind, the trader's or the background's, is taken
+    by a turn running or being reaped."""
 
     status_code = 429
 
@@ -200,7 +230,17 @@ ProtocolFactory = Callable[[EngineSpec, TurnRequest], TurnProtocol]
 PROTOCOLS: Mapping[str, ProtocolFactory] = {
     "claude_stream": ClaudeStream,
     "codex_app_server": CodexStream,
+    "acp": AcpStream,
 }
+
+
+def protocol_for(spec: EngineSpec) -> ProtocolFactory | None:
+    """The runner for ``spec``, or None. An ACP engine runs only once its spec has an
+    :class:`~services.agent.engines.acp.launch.AcpLaunch`: its confinement is built."""
+    if spec.protocol == "acp" and not isinstance(spec.launch, AcpLaunch):
+        return None
+    return PROTOCOLS.get(spec.protocol)
+
 
 _lock = real_threading.Lock()
 _runs: dict[str, EngineRun] = {}
@@ -273,7 +313,7 @@ def _program(spec: EngineSpec) -> tuple[str, ...]:
             "then try once more."
         )
     if not state.available:
-        raise EngineUnavailable(state.reason or discovery.DOCKER_REASON)
+        raise EngineUnavailable(state.reason or f"{title} is not available on this server.")
     if state.installed is not True or not state.argv:
         raise EngineUnavailable(
             f"{title} is not installed on the machine running OpenAlgo. Install it, choose "
@@ -293,7 +333,7 @@ def unavailable_sentence(spec: EngineSpec) -> str | None:
     Not checked yet, not available, not installed, outdated, or no runner.
     Sign-in is not part of it: the turn itself reports a signed-out CLI.
     """
-    if spec.protocol not in PROTOCOLS:
+    if protocol_for(spec) is None:
         return f"OpenAlgo cannot run {spec.title} replies yet."
     try:
         _program(spec)
@@ -329,10 +369,11 @@ def claim_turn(
             (409).
         ConversationBusy: A turn of this conversation is still running, being
             reaped or being stored (409).
-        EngineSlotsFull: :data:`MAX_ENGINE_PROCESSES` turns are (429).
+        EngineSlotsFull: Every slot of the turn's kind is taken (429): the
+            trader's :data:`MAX_ENGINE_PROCESSES`, or the background's.
     """
     spec = get_spec(request.engine_kind)
-    factory = PROTOCOLS.get(spec.protocol)
+    factory = protocol_for(spec)
     if factory is None:
         raise EngineUnavailable(f"OpenAlgo cannot run {spec.title} replies yet.")
     program = _program(spec)
@@ -378,13 +419,23 @@ def _try_claim(run: EngineRun, key: str) -> tuple[EngineRun | None, EngineRun | 
             displaced, holder = holder, None
         if holder is not None:
             return holder, None
-        if len(_runs) >= MAX_ENGINE_PROCESSES:
+        if not _slot_free(run):
             raise EngineSlotsFull()
         _runs[run.run_id] = run
         _conversations[key] = run
     if displaced is not None:
         displaced.released.set()
     return None, displaced
+
+
+def _slot_free(run: EngineRun) -> bool:
+    """Whether ``run`` may take a slot of its kind. Under ``_lock``."""
+    background = run.request.background
+    held = [other for other in _runs.values() if other.request.background == background]
+    if not background:
+        return len(held) < MAX_ENGINE_PROCESSES
+    same = sum(other.spec.kind == run.spec.kind for other in held)
+    return len(held) < run_queue.MAX_ENGINE_TURNS and same < run_queue.MAX_ENGINE_TURNS_PER_KIND
 
 
 def _release(run: EngineRun, *, recorded: bool = False) -> None:
@@ -425,6 +476,28 @@ def cancel_run(run_id: str) -> bool:
     return True
 
 
+def steer_run(run_id: str, text: str, images: Sequence[TurnImage] = ()) -> bool:
+    """Give a running engine turn a message to take in. False when it cannot take it now."""
+    with _lock:
+        run = _runs.get(run_id)
+    return run is not None and run.steer(text, images)
+
+
+def steers_images(run_id: str) -> bool:
+    """Whether the engine turn ``run_id`` can take pictures in a message sent mid-answer."""
+    with _lock:
+        run = _runs.get(run_id)
+    return run is not None and run.steers_images
+
+
+def answering_on(run_id: str) -> str | None:
+    """The engine kind of the turn ``run_id`` while it still answers; None once it is
+    finishing, and for no engine turn."""
+    with _lock:
+        run = _runs.get(run_id)
+    return run.spec.kind if run is not None and not run.finishing else None
+
+
 def is_engine_run(run_id: str) -> bool:
     """Whether ``run_id`` is an engine turn still running or being reaped."""
     with _lock:
@@ -435,6 +508,13 @@ def running() -> list[EngineRun]:
     """Every claimed turn, started or not."""
     with _lock:
         return list(_runs.values())
+
+
+def holds(conversation_id: int | str) -> bool:
+    """Whether an engine turn of ``conversation_id`` is claimed and not yet reaped and
+    stored (:func:`claim_turn`)."""
+    with _lock:
+        return _conversation_key(conversation_id) in _conversations
 
 
 #: Held by ``-out`` threads only, across the size check and the append, so
@@ -504,6 +584,39 @@ class _StderrLog:
             self._handle = None
 
 
+class _SteerAsk:
+    """A page's message waiting for the turn's reader, and what became of it."""
+
+    def __init__(self, text: str, images: Sequence[TurnImage] = ()) -> None:
+        self.text = text
+        self.images = tuple(images)
+        self.answered = real_threading.Event()
+        self.sent = False
+        self._lock = real_threading.Lock()
+        self._state = "waiting"
+
+    def claim(self) -> bool:
+        """Whether the reader may still send it. Once claimed it cannot be withdrawn."""
+        with self._lock:
+            if self._state != "waiting":
+                return False
+            self._state = "claimed"
+            return True
+
+    def answer(self, sent: bool) -> None:
+        self.sent = sent
+        self.answered.set()
+
+    def withdraw(self) -> bool:
+        """Withdraw it unless the reader claimed it; then say what the reader did."""
+        with self._lock:
+            if self._state == "waiting":
+                self._state = "withdrawn"
+                return False
+        real_threading.wait_for(self.answered, STEER_WAIT_S)
+        return self.sent
+
+
 class EngineRun:
     """One claimed engine turn.
 
@@ -513,7 +626,9 @@ class EngineRun:
     run, after its process tree is reaped and its run folder deleted, and for
     one claimed ``until_recorded`` also after :meth:`recorded`.
     ``reaped_at`` and ``awaiting_record`` are read and written under the
-    registry lock only.
+    registry lock only. ``engine_said`` is the engine's own words for the
+    failure the turn ended on (:attr:`Step.engine_said`), set on the ``-out``
+    thread before the turn's last frame is sent.
     """
 
     def __init__(
@@ -532,6 +647,7 @@ class EngineRun:
         self.released = real_threading.Event()
         self.reaped_at: float | None = None
         self.awaiting_record = until_recorded
+        self.engine_said: str | None = None
         self._hooks = hooks
         self._program = tuple(program)
         self._protocol = protocol
@@ -551,19 +667,29 @@ class EngineRun:
         self._pending: deque[Frame] = deque()
         self._deadline = 0.0
         self._ended = False
+        self._breached = False
         self._run_folder: Path | None = None
         self._guard: egress.Guard | None = None
         self._log = _StderrLog(spec.kind, self.run_id)
         self._end_source = TURN_END
         self._relaunch_asked = False
         self._grace_until: float | None = None
+        self._memory_read_at = 0.0
+        self._steers: Any = real_threading.Queue()
         if request.bridge is not None:
             request.bridge.attach(self.run_id, spec.kind)
+        if request.commands is not None:
+            request.commands.attach(self.run_id)
 
     @property
     def out_thread(self) -> Any:
         """The ``engine-<kind>-out`` thread once started, else None."""
         return self._out_thread
+
+    @property
+    def cancelled(self) -> bool:
+        """Stop was asked for: by the caller, a page that left, or OpenAlgo stopping."""
+        return self._cancel.is_set()
 
     @property
     def finishing(self) -> bool:
@@ -656,13 +782,19 @@ class EngineRun:
         bridge = self.request.bridge
         if bridge is not None:
             bridge.close(self._end_source)
+        commands = self.request.commands
+        if commands is not None:
+            commands.close(self._end_source)
         guard = self._guard
         if guard is not None:
             guard.close()
 
     def _live_frames(self) -> list[Frame]:
-        bridge = self.request.bridge
-        return bridge.take_live_frames() if bridge is not None else []
+        bridge, commands = self.request.bridge, self.request.commands
+        frames = bridge.take_live_frames() if bridge is not None else []
+        if commands is not None:
+            frames += commands.take_frames()
+        return frames
 
     def _start_frame(self) -> Start:
         return Start(
@@ -728,6 +860,11 @@ class EngineRun:
     def _end(self, frames: Sequence[Frame]) -> None:
         if self._ended:
             return
+        if not self._breached:
+            unfinished = self._protocol.unfinished()
+            if unfinished is not None:
+                self._breach(unfinished)
+                return
         self._ended = True
         self._revoke_access()
         self._pending.extend(self._live_frames())
@@ -745,11 +882,15 @@ class EngineRun:
             tmp = folder / "tmp"
             tmp.mkdir(mode=0o700, exist_ok=True)
             env = discovery.env_for(self.spec, "turn", tmp_dir=tmp)
+            refusal = discovery.turn_refusal(self.spec, self._program, tmp_dir=tmp)
         except procs.ScratchRootError as exc:
             self._end([Error(message=exc.sentence, kind=ErrorKind.CONFIG), _incomplete()])
             return
         except OSError:
             self._folder_failed()
+            return
+        if refusal is not None:
+            self._end([Error(message=refusal, kind=ErrorKind.CONFIG), _incomplete()])
             return
         if self.request.web and not self._open_guard(env):
             return
@@ -879,6 +1020,7 @@ class EngineRun:
                 return False
             for frame in self._live_frames():
                 self._emit(frame)
+            self._take_steers(time.monotonic())
             if self._take_lines(lines) or self._take_step(self._protocol.on_tick(time.monotonic())):
                 return self._relaunch_asked
             if len(self._pending) > MAX_PENDING_FRAMES:
@@ -891,6 +1033,8 @@ class EngineRun:
                 busy = True
             now = time.monotonic()
             if self._interrupted(now) or self._settled(proc, now, lines.eof and errors.eof):
+                return False
+            if self._over_memory(proc, now):
                 return False
             if not busy:
                 real_threading.sleep(READ_POLL_S)
@@ -936,6 +1080,39 @@ class EngineRun:
                 logger.warning(f"The {self.spec.title} stdin thread did not stop")
         self._feeder = None
 
+    @property
+    def steers_images(self) -> bool:
+        """Whether a message steered into this turn may carry pictures."""
+        return bool(getattr(self._protocol, "steers_images", False))
+
+    def steer(self, text: str, images: Sequence[TurnImage] = ()) -> bool:
+        """Give the running turn ``text`` to take in; False when it cannot take it now.
+
+        Waits up to :data:`STEER_WAIT_S` for the turn's reader, the only thread
+        that speaks to the CLI. A message it has not reached by then is
+        withdrawn, so it is never both refused and sent.
+        """
+        ask = _SteerAsk(text, images)
+        self._steers.put(ask)
+        if real_threading.wait_for(ask.answered, STEER_WAIT_S):
+            return ask.sent
+        return ask.withdraw()
+
+    def _take_steers(self, now: float) -> None:
+        while True:
+            try:
+                ask = self._steers.get_nowait()
+            except real_threading.Empty:
+                return
+            if not ask.claim():
+                continue
+            lines = None
+            if not self._ended and not self._cancel.is_set():
+                lines = self._protocol.steer(ask.text, now, ask.images)
+            for line in lines or ():
+                self._outbox.put(line)
+            ask.answer(bool(lines))
+
     def _interrupted(self, now: float) -> bool:
         """Kill the tree and end the turn on Stop, once the protocol's interrupt had its
         grace, or past the turn cap."""
@@ -961,6 +1138,35 @@ class EngineRun:
             for line in lines:
                 self._outbox.put(line)
         return now < self._grace_until
+
+    def _over_memory(self, proc: Any, now: float) -> bool:
+        """Stop the turn once its tree holds more than the spec's ``memory_cap_mb``,
+        read every :data:`MEMORY_CHECK_S`. True when it was stopped."""
+        cap = self.spec.memory_cap_mb
+        if cap is None or self._ended or now - self._memory_read_at < MEMORY_CHECK_S:
+            return False
+        self._memory_read_at = now
+        try:
+            held = procs.tree_memory_bytes(proc.pid)
+        except procs.MemoryUnreadable as exc:
+            logger.warning(
+                f"{self.spec.title} reply {self.run_id}: its memory could not be read ({exc}); "
+                "stopping it"
+            )
+            self._stop_with(
+                Error(message=memory_unread_sentence(self.spec.title), kind=ErrorKind.INTERNAL)
+            )
+            return True
+        if held is None or held <= cap * 1024 * 1024:
+            return False
+        logger.warning(
+            f"{self.spec.title} reply {self.run_id} held {held // (1024 * 1024)} MB, over its "
+            f"{cap} MB cap; stopping it"
+        )
+        self._stop_with(
+            Error(message=memory_sentence(self.spec.title, cap), kind=ErrorKind.INTERNAL)
+        )
+        return True
 
     def _stop_with(self, error: Error) -> None:
         self._kill()
@@ -999,6 +1205,8 @@ class EngineRun:
                     session_id=step.session_id,
                 ),
             )
+        if step.engine_said:
+            self.engine_said = step.engine_said
         if step.finished:
             if step.kill or self._cancel.is_set():
                 self._kill()
@@ -1010,6 +1218,7 @@ class EngineRun:
                 self._emit(frame)
 
     def _breach(self, violation: Violation) -> None:
+        self._breached = True
         title = self.spec.title
         sentence = breach_sentence(title)
         logger.warning(

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 import {
   type EngineCommandShell,
+  type EngineDocker,
   type EngineModelList,
   type EngineRunAs,
   type EngineSnapshot,
@@ -21,9 +22,10 @@ import { type EngineRowState, engineRowState } from './engineRowState'
 import { SettingsFold, SettingsItem } from './SettingsList'
 import { engineStatus } from './settingsStatus'
 
-const POLL_MS = 2000
-
 function signedInText(engine: EngineSnapshot): string {
+  if (onFreeModels(engine)) {
+    return `No sign-in stored: ${engine.title}'s free models only`
+  }
   if (engine.signed_in === true) {
     const how = engine.sign_in_method === 'api_key' ? 'Yes, with an API key' : 'Yes'
     return engine.account ? `${how}, as ${engine.account}` : how
@@ -36,6 +38,10 @@ function onApiKey(engine: EngineSnapshot): boolean {
   return engine.signed_in === true && engine.sign_in_method === 'api_key'
 }
 
+function onFreeModels(engine: EngineSnapshot): boolean {
+  return engine.signed_in === true && engine.sign_in_method === 'free'
+}
+
 function ApiKeyNote({ engine }: { engine: EngineSnapshot }) {
   if (!onApiKey(engine)) return null
   const next =
@@ -46,6 +52,16 @@ function ApiKeyNote({ engine }: { engine: EngineSnapshot }) {
     <p className="text-sm text-muted-foreground">
       {engine.title} is signed in with an API key, so whatever it runs is billed to that API
       account, not to a subscription.{next}
+    </p>
+  )
+}
+
+function FreeModelsNote({ engine }: { engine: EngineSnapshot }) {
+  if (!onFreeModels(engine)) return null
+  return (
+    <p className="text-sm text-muted-foreground">
+      {engine.title} has no sign-in stored, so it runs only its free models, which have a usage
+      limit. Run the sign-in command below to use a provider you have an account with.
     </p>
   )
 }
@@ -169,13 +185,54 @@ function EngineModels({ engine }: { engine: EngineSnapshot }) {
   )
 }
 
+function PerProviderSignIn({
+  engine,
+  signIn,
+  onRescan,
+  rescanBusy,
+  commandShell,
+}: { engine: EngineSnapshot; signIn: string } & RescanProps) {
+  const where = whereToRun(commandShell)
+  return (
+    <div className="space-y-2">
+      <p className="text-sm text-muted-foreground">
+        {engine.title} keeps a sign-in for each provider. To add one or replace a key, run this{' '}
+        {where} on the machine running OpenAlgo, then check again. OpenAlgo never signs in to{' '}
+        {engine.title} for you.
+      </p>
+      <CommandLine command={signIn} />
+      {engine.sign_out_command ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            To remove one, run this {where} and choose it:
+          </p>
+          <CommandLine command={engine.sign_out_command} />
+        </>
+      ) : null}
+      <CheckAgain onRescan={onRescan} rescanBusy={rescanBusy} />
+    </div>
+  )
+}
+
 function TerminalSignIn({
   engine,
   onRescan,
   rescanBusy,
   commandShell,
 }: { engine: EngineSnapshot } & RescanProps) {
-  if ((engine.signed_in === true && !onApiKey(engine)) || !engine.sign_in_command) return null
+  if (engine.sign_in_per_provider && engine.sign_in_command) {
+    return (
+      <PerProviderSignIn
+        engine={engine}
+        signIn={engine.sign_in_command}
+        onRescan={onRescan}
+        rescanBusy={rescanBusy}
+        commandShell={commandShell}
+      />
+    )
+  }
+  const another = onApiKey(engine) || onFreeModels(engine)
+  if ((engine.signed_in === true && !another) || !engine.sign_in_command) return null
   return (
     <div className="space-y-2">
       <p className="text-sm text-muted-foreground">
@@ -290,6 +347,7 @@ function RowBody({
           <EngineModels engine={engine} />
           <Reason text={engine.reason?.trim()} />
           <ApiKeyNote engine={engine} />
+          <FreeModelsNote engine={engine} />
           {engine.sign_in_kind === 'device' ? (
             <EngineDeviceSignIn engine={engine} />
           ) : (
@@ -317,11 +375,23 @@ function RunAsNote({ runAs }: { runAs: EngineRunAs }) {
   )
 }
 
+function DockerNote({ docker }: { docker: EngineDocker }) {
+  return (
+    <p className="text-sm text-muted-foreground">
+      OpenAlgo runs in the Docker container <span className="font-mono">{docker.container}</span>.
+      Run the commands below on the machine that runs Docker, with sudo if your Docker needs it:
+      they install and sign in the program inside the container, where it and your sign-in stay on
+      the <span className="font-mono">{docker.volume}</span> volume when the image is updated.
+    </p>
+  )
+}
+
 function EngineRow({
   engine,
   runAs,
+  docker,
   ...rescan
-}: RowProps & { runAs: EngineRunAs | null | undefined }) {
+}: RowProps & { runAs: EngineRunAs | null | undefined; docker: EngineDocker | null | undefined }) {
   const [open, setOpen] = useState(false)
   const state = engineRowState(engine)
   const { status, action } = engineStatus(engine)
@@ -336,6 +406,7 @@ function EngineRow({
       onToggle={() => setOpen(!open)}
     >
       {runAs && commands ? <RunAsNote runAs={runAs} /> : null}
+      {docker && commands ? <DockerNote docker={docker} /> : null}
       <RowBody state={state} engine={engine} {...rescan} />
     </SettingsItem>
   )
@@ -354,7 +425,6 @@ export function EngineRows() {
     queryKey: engineQueryKeys.list(),
     queryFn: getEngines,
     retry: false,
-    refetchInterval: (query) => (query.state.data?.refreshing ? POLL_MS : false),
   })
 
   const rescan = useMutation({
@@ -377,6 +447,7 @@ export function EngineRows() {
       key={engine.kind}
       engine={engine}
       runAs={data?.run_as}
+      docker={data?.docker}
       onRescan={() => rescan.mutate()}
       rescanBusy={rescan.isPending || refreshing}
       commandShell={data?.command_shell ?? 'sh'}

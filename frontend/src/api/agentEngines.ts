@@ -19,7 +19,7 @@
  * | getEngineSignIn      | GET    /agent/api/engines/<kind>/sign-in |                  | EngineSignInFlow     |
  * | cancelEngineSignIn   | DELETE /agent/api/engines/<kind>/sign-in |                  | EngineSignInFlow     |
  * | signOutEngine        | POST   /agent/api/engines/<kind>/sign-out | `{}`            | EngineSnapshot       |
- * | testEngine           | POST   /agent/api/engines/<kind>/test   | `{}`              | EngineTestOutcome    |
+ * | testEngine           | POST   /agent/api/engines/<kind>/test   | `{model?}`        | EngineTestOutcome    |
  *
  * `setEngineEnabled` and `addEngineModel` answer `{status, data, message}`;
  * the page shows that `message`. A PUT carries `enabled` or `cli_path`, never
@@ -30,7 +30,8 @@
  * fixed short prompt, on the account that program is signed in to, and can
  * take about three minutes. It answers 409 while a test of that engine runs
  * and 400 for an engine that cannot be tested now (not installed, signed out,
- * outdated, or one whose chats come in a later update).
+ * outdated, or one whose chats come in a later update) or for a `model` it
+ * does not list.
  *
  * Security invariants of this contract:
  *
@@ -47,7 +48,7 @@ import { type AgentModel, agentQueryKeys } from './agent'
 import { webClient } from './client'
 
 /** The engines this release serves. */
-export type EngineKind = 'claude_code' | 'codex' | 'grok'
+export type EngineKind = 'claude_code' | 'codex' | 'grok' | 'opencode'
 
 /**
  * How the operator signs an engine's CLI in.
@@ -65,9 +66,10 @@ export type EngineConfinement = 'untested' | 'confined' | 'cannot_confine'
 
 /**
  * How the CLI says it is signed in. `api_key` means what it runs is billed to
- * that API account, never to a subscription.
+ * that API account, never to a subscription. `free` means no sign-in is
+ * stored and the CLI runs its free models (OpenCode).
  */
-export type EngineSignInMethod = 'subscription' | 'api_key'
+export type EngineSignInMethod = 'subscription' | 'api_key' | 'free'
 
 /**
  * The shell every shown command is written for: PowerShell on Windows (the
@@ -79,6 +81,16 @@ export type EngineCommandShell = 'powershell' | 'sh'
 export interface EngineRunAs {
   user: string
   home: string
+}
+
+/**
+ * OpenAlgo runs in its Docker image: the commands start with `docker exec -it <container>`
+ * and run on the machine that runs Docker; appuser's home, where the engines and their
+ * sign-ins live, is kept on `volume`.
+ */
+export interface EngineDocker {
+  container: string
+  volume: string
 }
 
 /** One model an engine can run. */
@@ -111,7 +123,7 @@ export interface EngineSnapshot {
   kind: EngineKind
   /** Plain-text name, shown as is. */
   title: string
-  /** False when the engine cannot run on this server at all (Grok Build on Windows, the Docker image). */
+  /** False when the engine cannot run on this server at all, as Grok Build on Windows. */
   available: boolean
   /** The sentence shown when `available` is false. */
   unavailable_reason: string | null
@@ -145,6 +157,14 @@ export interface EngineSnapshot {
    */
   changed_since_test: boolean
   /**
+   * True while OpenAlgo runs the safety test again by itself because the
+   * program changed since it passed. Turns wait for it. False when the server
+   * does not say.
+   */
+  retesting: boolean
+  /** How the last safety test OpenAlgo ran by itself after an update ended, or null. */
+  last_retest: EngineRetest | null
+  /**
    * Why the engine cannot be confined: the sentence saved with
    * `cannot_confine` by a failed safety test or a reply that was stopped.
    * Null otherwise.
@@ -155,6 +175,12 @@ export interface EngineSnapshot {
    * instructions file out of its chats. False when the server does not say.
    */
   loads_personal_instructions: boolean
+  /**
+   * True when the program's own sandbox refused to start on this Linux
+   * server, as inside Docker. OpenAlgo's limits on the engine do not rely on
+   * it. False when the server does not say.
+   */
+  sandbox_blocked: boolean
   /** A trader-facing sentence about whatever is not right, or null. */
   reason: string | null
   /** The vendor's install command, complete and copyable, or null when there is none. */
@@ -166,6 +192,14 @@ export interface EngineSnapshot {
    * when the server runs as another user.
    */
   sign_in_command: string | null
+  /** The CLI's own sign-out from a terminal, in the same form, or null when it has none. */
+  sign_out_command: string | null
+  /**
+   * The CLI keeps one sign-in per provider (OpenCode): its sign-in command adds
+   * a provider or replaces a key, so both commands stay useful while it is
+   * signed in.
+   */
+  sign_in_per_provider: boolean
   /** The sign-out route runs the CLI's own sign-out for this engine. */
   can_sign_out: boolean
   /**
@@ -179,10 +213,30 @@ export interface EngineSnapshot {
   models: EngineModelList | null
   /** Why an installed engine has no list (signed out, no answer), or null. */
   models_note: string | null
+  /**
+   * The model the safety test runs on unless the trader chooses another: the
+   * one chosen for it last, else the earliest model added for the engine;
+   * null for the engine's own default.
+   */
+  test_model: string | null
+  /**
+   * Why the next safety test should run on another model, as when the last
+   * one ran on the engine's own default and its sign-in did not answer; or null.
+   */
+  test_note: string | null
   /** Unix seconds of the last probe; null before the first one finishes. */
   checked_at: number | null
   /** Turned on for chats (`ag_engine.enabled`); false when the engine has no row. */
   enabled: boolean
+}
+
+/** A safety test OpenAlgo ran by itself after the engine's program changed. */
+export interface EngineRetest {
+  result: EngineTestResult
+  /** The trader's sentence about it, shown as is. */
+  message: string
+  /** Unix seconds it ended. */
+  at: number
 }
 
 export interface EnginesListing {
@@ -191,6 +245,7 @@ export interface EnginesListing {
   refreshing: boolean
   run_as: EngineRunAs | null
   command_shell: EngineCommandShell
+  docker: EngineDocker | null
 }
 
 /** How a safety test ended. Anything the server sends besides these reads as `fail`. */
@@ -201,6 +256,8 @@ export interface EngineTestOutcome {
   result: EngineTestResult
   /** The server's sentence about the result, shown as is; empty when it sent none. */
   message: string
+  /** The model the test ran on, or null for the one the program picks itself. */
+  model: string | null
   /** The engine as it stands after the test, or null when the reply carried none. */
   snapshot: EngineSnapshot | null
 }
@@ -252,15 +309,33 @@ function engineUrl(kind: EngineKind, suffix = ''): string {
   return `${ENGINES_BASE}/${encodeURIComponent(kind)}${suffix}`
 }
 
+function readRetest(retest: unknown): EngineRetest | null {
+  if (typeof retest !== 'object' || retest === null) return null
+  const { result, message, at } = retest as Partial<Record<keyof EngineRetest, unknown>>
+  if (typeof message !== 'string' || !message.trim() || typeof at !== 'number') return null
+  return { result: readTestResult(result), message, at }
+}
+
 function readSnapshot(engine: EngineSnapshot): EngineSnapshot {
   const confinementReason = engine.confinement_reason
   return {
     ...engine,
     enabled: engine.enabled === true,
     changed_since_test: engine.changed_since_test === true,
+    retesting: engine.retesting === true,
+    last_retest: readRetest(engine.last_retest),
     confinement_reason:
       typeof confinementReason === 'string' && confinementReason.trim() ? confinementReason : null,
     loads_personal_instructions: engine.loads_personal_instructions === true,
+    sandbox_blocked: engine.sandbox_blocked === true,
+    sign_out_command:
+      typeof engine.sign_out_command === 'string' && engine.sign_out_command.trim()
+        ? engine.sign_out_command
+        : null,
+    sign_in_per_provider: engine.sign_in_per_provider === true,
+    test_model: typeof engine.test_model === 'string' ? engine.test_model : null,
+    test_note:
+      typeof engine.test_note === 'string' && engine.test_note.trim() ? engine.test_note : null,
   }
 }
 
@@ -272,23 +347,38 @@ export async function getEngines(): Promise<EnginesListing> {
     refreshing: listing?.refreshing === true,
     run_as: listing?.run_as ?? null,
     command_shell: listing?.command_shell === 'powershell' ? 'powershell' : 'sh',
+    docker: readDocker(listing?.docker),
   }
+}
+
+function readDocker(docker: unknown): EngineDocker | null {
+  if (typeof docker !== 'object' || docker === null) return null
+  const { container, volume } = docker as Record<string, unknown>
+  return typeof container === 'string' && typeof volume === 'string' ? { container, volume } : null
 }
 
 function readTestResult(result: unknown): EngineTestResult {
   return result === 'pass' || result === 'inconclusive' ? result : 'fail'
 }
 
-/** Run the safety test. Resolves when the test has finished, which can take about three minutes. */
-export async function testEngine(kind: EngineKind): Promise<EngineTestOutcome> {
+/**
+ * Run the safety test, on `model` when given (a model the engine lists, or
+ * null for its own default), which later tests keep. Resolves when the test
+ * has finished, which can take about three minutes.
+ */
+export async function testEngine(
+  kind: EngineKind,
+  model?: string | null
+): Promise<EngineTestOutcome> {
   const response = await webClient.post<{ data?: Partial<EngineTestOutcome> }>(
     engineUrl(kind, '/test'),
-    {}
+    model === undefined ? {} : { model }
   )
   const outcome = response.data?.data
   return {
     result: readTestResult(outcome?.result),
     message: typeof outcome?.message === 'string' ? outcome.message : '',
+    model: typeof outcome?.model === 'string' && outcome.model ? outcome.model : null,
     snapshot: outcome?.snapshot ? readSnapshot(outcome.snapshot) : null,
   }
 }

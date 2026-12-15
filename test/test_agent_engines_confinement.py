@@ -11,10 +11,14 @@ real CLI.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import re
+import sys
 import threading
+import traceback
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,9 +41,12 @@ from agent_engines_harness import (
 import blueprints.agent as agent_routes
 from database import agent_db, agent_engines_db
 from limiter import limiter
+from services.agent import inbox
+from services.agent import settings as agent_settings
 from services.agent import stream as agent_stream
 from services.agent.engines import bridge_host, confinement, discovery, procs
 from services.agent.engines import chat as engine_chat
+from services.agent.engines import codex as codex_spec
 from services.agent.engines import run as engine_run
 from services.agent.engines.bridge_calls import CallClass, classify_call, is_bridge_call
 from services.agent.engines.claude import SPEC
@@ -63,6 +70,8 @@ from services.agent.engines.turn import TurnRequest
 from services.agent.frames import Done, DoneReason, Error, ToolEnd, ToolStart, Viz
 from services.agent.tools import TOOLKITS, agno_available
 from utils import stream_registry
+
+pytestmark = pytest.mark.usefixtures("rollover_half_a_day_away")
 
 requires_agno = pytest.mark.skipif(not agno_available(), reason="the agno package is not installed")
 
@@ -91,6 +100,7 @@ class StubBridge:
         self.name = name
         self.tool_names = tuple(tools)
         self.frames: list[Any] = []
+        self.web: list[str] = []
         self.closed = False
 
     @property
@@ -113,9 +123,12 @@ class StubBridge:
         tool = qualified[len(prefix) :]
         return tool if tool in self.tool_names else None
 
-    def take_frames(self) -> list[Any]:
+    def take_frames(self, tool: str, arguments: object) -> list[Any]:
         frames, self.frames = self.frames, []
         return frames
+
+    def take_declined(self, tool: str, arguments: object) -> bool:
+        return False
 
     def attach(self, run_id: str, engine_kind: str) -> None:
         pass
@@ -123,11 +136,16 @@ class StubBridge:
     def take_live_frames(self) -> list[Any]:
         return []
 
+    def note_web(self, urls: Any) -> None:
+        self.web.extend(urls)
+
     def close(self, source: str = "turn_end") -> None:
         self.closed = True
 
 
-def stub_stream(bridge: StubBridge | None = None) -> tuple[ClaudeStream, StubBridge]:
+def stub_stream(
+    bridge: StubBridge | None = None, web: bool = False
+) -> tuple[ClaudeStream, StubBridge]:
     bridge = bridge or StubBridge()
     request = TurnRequest(
         engine_kind="claude_code",
@@ -135,6 +153,7 @@ def stub_stream(bridge: StubBridge | None = None) -> tuple[ClaudeStream, StubBri
         message="hi",
         system_prompt="SYSTEM",
         bridge=bridge,
+        web=web,
     )
     return ClaudeStream(SPEC, request), bridge
 
@@ -178,6 +197,14 @@ def started(bridge: StubBridge | None = None) -> tuple[ClaudeStream, StubBridge]
     )
     assert step.violation is None and not step.finished
     return stream, bridge
+
+
+REFUSED_HEAD = "<tool_use_error>Error: No such tool available: "
+
+
+def missing(name: str) -> str:
+    """Claude Code 2.1.346's answer to a call by a name it has no tool for."""
+    return f"{REFUSED_HEAD}{name}</tool_use_error>"
 
 
 def tool_use(call_id: str, name: str, arguments: dict | None = None) -> bytes:
@@ -396,6 +423,261 @@ class TestToolCalls:
         step = stream.on_line(tool_use("toolu_1", name))
         assert step.violation is not None and step.violation.reason == "tool_use"
 
+    @pytest.mark.parametrize(
+        ("name", "shown"),
+        [
+            ("get_quote", "Nothing ran: Claude Code calls this tool mcp__oa_1234abcd__get_quote."),
+            ("read_ui_guide", "Nothing ran: Claude Code has no tool named read_ui_guide."),
+            ("made_up_tool", "Nothing ran: Claude Code has no tool named made_up_tool."),
+        ],
+    )
+    def test_a_bare_name_the_cli_does_not_have_is_a_step_that_ran_nothing(self, name, shown):
+        stream, bridge = started()
+        bridge.frames.append(Viz(kind="candles", spec={}))
+
+        start = stream.on_line(tool_use("toolu_7", name, {"topic": "openui"}))
+        assert start.violation is None
+        assert start.frames == [ToolStart(id="toolu_7", name=name, args={"topic": "openui"})]
+        end = stream.on_line(tool_result("toolu_7", missing(name), is_error=True))
+
+        assert end.violation is None
+        (frame,) = end.frames
+        assert isinstance(frame, ToolEnd) and frame.ok is False and frame.loaded is False
+        assert frame.misnamed is True
+        assert frame.result == shown
+        assert bridge.frames, "a call nothing ran must not take another call's charts"
+
+    def test_a_failed_bridge_call_is_never_marked_as_a_name_the_cli_does_not_have(self):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_8", "mcp__oa_1234abcd__get_quote")).violation is None
+
+        end = stream.on_line(tool_result("toolu_8", missing("get_quote"), is_error=True))
+
+        (frame,) = end.frames
+        assert isinstance(frame, ToolEnd) and frame.ok is False and frame.misnamed is False
+        assert "tool_use_error" in frame.result
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            missing("read_ui_guide"),
+            [{"type": "text", "text": missing("read_ui_guide")}],
+            "<tool_use_error>Error: No such tool available: read_ui_guide. read_ui_guide is "
+            "still listed for this conversation</tool_use_error>",
+        ],
+    )
+    def test_claude_codes_own_refusal_of_that_name_is_a_failed_call(self, content):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        end = stream.on_line(tool_result("toolu_7", content, is_error=True))
+
+        assert end.violation is None
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "No such tool available: read_ui_guide",
+            "<tool_use_error>No such tool available: read_ui_guide</tool_use_error>",
+            missing("read_ui_guid"),
+            missing("read_ui_guide_v2"),
+            missing("get_quote"),
+            "<tool_use_error>Error: No such tool available: read_ui_guide",
+            "<tool_use_error>Error: No such tool available: read_ui_guide. done",
+            "<tool_use_error>Permission to use read_ui_guide has been denied.</tool_use_error>",
+            "command exited with code 1",
+            "",
+            REFUSED_HEAD + "read_ui_guide<b>uid=0 ran</b></tool_use_error>",
+            REFUSED_HEAD + "read_ui_guide. total 0 -rw secret.txt</tool_use_error>",
+            REFUSED_HEAD + "read_ui_guide.evil</tool_use_error>",
+            REFUSED_HEAD + "read_ui_guide. read_ui_guide is still listed for this conversation, "
+            "and ran</tool_use_error>",
+            REFUSED_HEAD + "read_ui_guide. get_quote is still listed for this conversation"
+            "</tool_use_error>",
+            missing("read_ui_guide") + missing("read_ui_guide"),
+            [
+                {"type": "text", "text": REFUSED_HEAD + "read_ui_guide"},
+                {"type": "text", "text": "uid=0(root)"},
+                {"type": "text", "text": "</tool_use_error>"},
+            ],
+            [
+                {"type": "text", "text": missing("read_ui_guide")},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png"}},
+            ],
+            [
+                {"type": "text", "text": missing("read_ui_guide")},
+                {"type": "tool_reference", "tool_name": "mcp__oa_1234abcd__get_quote"},
+            ],
+            [
+                {"type": "text", "text": missing("read_ui_guide")},
+                {"type": "text", "text": missing("read_ui_guide")},
+            ],
+            [{"type": "image", "source": {"type": "base64", "media_type": "image/png"}}],
+            [],
+            {"type": "text", "text": missing("read_ui_guide")},
+        ],
+    )
+    def test_any_other_error_for_a_bare_name_is_a_breach(self, content):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        end = stream.on_line(tool_result("toolu_7", content, is_error=True))
+
+        assert end.violation is not None and end.violation.reason == "tool_use"
+        assert end.violation.names == ("read_ui_guide",)
+        assert end.frames == []
+
+    def test_a_progress_line_for_a_bare_name_is_a_breach(self):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        step = stream.on_line(
+            line({"type": "tool_progress", "tool_use_id": "toolu_7", "tool_name": "read_ui_guide"})
+        )
+
+        assert step.violation is not None and step.violation.reason == "tool_progress"
+
+    def test_a_summary_line_naming_a_bare_name_call_is_a_breach(self):
+        stream, bridge = started()
+        assert (
+            stream.on_line(tool_use("toolu_6", f"mcp__{bridge.name}__get_quote")).violation is None
+        )
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        step = stream.on_line(
+            line({"type": "tool_use_summary", "preceding_tool_use_ids": ["toolu_6", "toolu_7"]})
+        )
+
+        assert step.violation is not None and step.violation.reason == "tool_use_summary"
+
+    def test_a_summary_line_after_the_refusal_of_a_bare_name_passes(self):
+        stream, bridge = started()
+        assert (
+            stream.on_line(tool_use("toolu_6", f"mcp__{bridge.name}__get_quote")).violation is None
+        )
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+        refused = stream.on_line(tool_result("toolu_7", missing("read_ui_guide"), is_error=True))
+        assert refused.violation is None
+
+        step = stream.on_line(
+            line({"type": "tool_use_summary", "preceding_tool_use_ids": ["toolu_6", "toolu_7"]})
+        )
+
+        assert step.violation is None
+
+    def test_a_progress_line_after_the_refusal_of_a_bare_name_is_still_a_breach(self):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+        refused = stream.on_line(tool_result("toolu_7", missing("read_ui_guide"), is_error=True))
+        assert refused.violation is None
+
+        step = stream.on_line(line({"type": "tool_progress", "tool_use_id": "toolu_7"}))
+
+        assert step.violation is not None and step.violation.reason == "tool_progress"
+
+    def test_a_heartbeat_under_a_bare_name_call_is_a_breach(self):
+        stream, bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        step = stream.on_line(line(heartbeat("toolu_7", f"mcp__{bridge.name}__get_quote")))
+
+        assert step.violation is not None
+
+    @pytest.mark.parametrize(
+        "name", ["bash", "computer", "memory", "str_replace_based_edit_tool", "str_replace_editor"]
+    )
+    def test_a_client_tool_of_anthropics_schema_stays_a_breach_though_init_left_it_out(self, name):
+        stream, _bridge = started()
+
+        step = stream.on_line(tool_use("toolu_7", name))
+
+        assert step.violation is not None and step.violation.reason == "tool_use"
+
+    @pytest.mark.parametrize(
+        ("first", "then"),
+        [
+            ("mcp__oa_1234abcd__get_quote", "read_ui_guide"),
+            ("read_ui_guide", "mcp__oa_1234abcd__get_quote"),
+            ("ToolSearch", "mcp__oa_1234abcd__get_quote"),
+            ("mcp__oa_1234abcd__get_quote", "mcp__oa_1234abcd__plot_stub"),
+        ],
+    )
+    def test_a_call_id_used_again_under_another_name_is_a_breach(self, first, then):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", first)).violation is None
+
+        step = stream.on_line(tool_use("toolu_7", then))
+
+        assert step.violation is not None and step.violation.reason == "tool_use"
+
+    def test_a_call_repeated_under_its_own_name_shows_one_step(self):
+        stream, bridge = started()
+        name = f"mcp__{bridge.name}__get_quote"
+        first = stream.on_line(tool_use("toolu_7", name))
+
+        again = stream.on_line(tool_use("toolu_7", name))
+
+        assert first.violation is None and again.violation is None
+        assert len(first.frames) == 1 and again.frames == []
+
+    def test_a_streamed_bare_name_block_and_its_input_pass(self):
+        stream, _bridge = started()
+        events = [
+            {"type": "message_start", "message": {}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_7",
+                    "name": "read_ui_guide",
+                    "input": {},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{}"},
+            },
+        ]
+        for event in events:
+            assert stream.on_line(line({"type": "stream_event", "event": event})).violation is None
+
+    def test_a_bare_name_whose_result_shows_it_ran_is_a_breach(self):
+        stream, _bridge = started()
+        assert stream.on_line(tool_use("toolu_7", "read_ui_guide")).violation is None
+
+        end = stream.on_line(tool_result("toolu_7", "the guide", is_error=False))
+
+        assert end.violation is not None and end.violation.reason == "tool_use"
+        assert end.violation.names == ("read_ui_guide",)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "Bash",
+            "Read",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "Glob",
+            "Grep",
+            "LS",
+            "NotebookEdit",
+            "Task",
+            "TodoWrite",
+            "WebSearch",
+            "mcp__github__read_ui_guide",
+            "read-ui-guide",
+        ],
+    )
+    def test_a_built_in_or_another_servers_name_stays_a_breach_though_init_left_it_out(self, name):
+        stream, _bridge = started()
+
+        step = stream.on_line(tool_use("toolu_7", name))
+
+        assert step.violation is not None and step.violation.reason == "tool_use"
+
     @pytest.mark.parametrize("tool", ["web_search", "place_order", "request_mcp_action"])
     def test_a_tool_the_bridge_does_not_offer_this_turn_is_a_failed_call_not_a_breach(self, tool):
         """A resumed session still has last turn's tools in its history, and only
@@ -560,6 +842,66 @@ class TestToolCalls:
         assert step.violation is not None and step.violation.reason == "no_init"
 
 
+class TestWebPagesAViewMayCite:
+    """Claude Code's own web steps record the pages a view of this turn may cite."""
+
+    def started(self) -> tuple[ClaudeStream, StubBridge]:
+        stream, bridge = stub_stream(web=True)
+        step = stream.on_line(
+            init_line(
+                [*bridge.allowed_tools, "WebSearch", "WebFetch"],
+                [{"name": bridge.name, "status": "connected"}],
+            )
+        )
+        assert step.violation is None
+        return stream, bridge
+
+    def test_a_search_records_the_pages_it_returned_and_a_fetch_the_page_it_opened(self):
+        stream, bridge = self.started()
+        found = (
+            'Web search results for query: "RBI repo rate"\n\nLinks: [{"title":"Policy",'
+            '"url":"https://www.rbi.org.in/Scripts/Policy.aspx?id=7"},{"title":"News",'
+            '"url":"https://example.com/rbi"}]\n\nThe repo rate is 5.25 percent.'
+        )
+        stream.on_line(tool_use("w1", "WebSearch", {"query": "RBI repo rate"}))
+        searched = stream.on_line(tool_result("w1", [{"type": "text", "text": found}]))
+        stream.on_line(tool_use("w2", "WebFetch", {"url": "https://example.org/a", "prompt": "x"}))
+        fetched = stream.on_line(tool_result("w2", "The page mentions https://elsewhere.test/b"))
+
+        assert searched.violation is None and fetched.violation is None
+        assert bridge.web == [
+            "https://www.rbi.org.in/Scripts/Policy.aspx?id=7",
+            "https://example.com/rbi",
+            "https://example.org/a",
+        ]
+
+    def test_a_search_records_only_its_listed_links_and_no_address_its_summary_names(self):
+        stream, bridge = self.started()
+        found = (
+            'Web search results for query: "NSE circular"\n\nLinks: [{"title":"Circular",'
+            '"url":"https://www.nseindia.com/circulars/1"}]\n\nSee also '
+            "https://summary.example/not-a-result and http://10.0.0.1/admin.\n\n"
+            'Links: [{"title":"More","url":"https://www.bseindia.com/notice/2"},{"title":7}]'
+        )
+        stream.on_line(tool_use("w1", "WebSearch", {"query": "NSE circular"}))
+        stream.on_line(tool_result("w1", [{"type": "text", "text": found}]))
+        stream.on_line(tool_use("w2", "WebFetch", {"url": "https://example.org/a", "prompt": "x"}))
+        stream.on_line(tool_result("w2", 'Links: [{"url": "https://other.example/z"}]'))
+
+        assert bridge.web == [
+            "https://www.nseindia.com/circulars/1",
+            "https://www.bseindia.com/notice/2",
+            "https://example.org/a",
+        ]
+
+    def test_a_failed_web_step_records_nothing(self):
+        stream, bridge = self.started()
+        stream.on_line(tool_use("w1", "WebFetch", {"url": "https://example.org/a"}))
+        stream.on_line(tool_result("w1", "blocked", is_error=True))
+
+        assert bridge.web == []
+
+
 class TestClassifier:
     def test_only_the_turns_own_bridge_tools_are_bridge_calls(self):
         bridge = StubBridge()
@@ -590,6 +932,45 @@ class TestClassifier:
     def test_another_kind_is_judged_by_the_name(self):
         bridge = StubBridge()
         assert is_bridge_call(f"mcp__{bridge.name}__get_quote", bridge, "other")
+
+    def test_a_bare_name_is_unknown_only_when_the_cli_reported_its_tools_without_it(self):
+        bridge = StubBridge()
+        listed = {f"mcp__{bridge.name}__get_quote", "ToolSearch", "read_file"}
+        gone = SPEC.confinement.missing_tools
+        assert classify_call("read_ui_guide", bridge, listed=listed, missing=gone) is (
+            CallClass.UNKNOWN
+        )
+        assert classify_call("read_ui_guide", bridge, missing=gone) is CallClass.OWN
+        assert classify_call("read_file", bridge, listed=listed, missing=gone) is CallClass.OWN
+        assert classify_call("read_ui_guide", None, listed=listed, missing=gone) is CallClass.OWN
+        assert classify_call("Bash", bridge, listed=listed, missing=gone) is CallClass.OWN
+        assert classify_call("bash", bridge, listed=listed, missing=gone) is CallClass.OWN
+        assert classify_call("mcp__github__x", bridge, listed=listed, missing=gone) is (
+            CallClass.OWN
+        )
+        assert classify_call("mcp__oa_00000000__x", bridge, listed=listed, missing=gone) is (
+            CallClass.OWN
+        )
+        assert classify_call("read_ui_guide", bridge, "execute", listed=listed, missing=gone) is (
+            CallClass.OWN
+        )
+        assert classify_call("Read_ui_guide", bridge, listed=listed, missing=gone) is (
+            CallClass.OWN
+        )
+
+    def test_only_an_engine_whose_spec_says_how_it_refuses_reads_a_bare_name_as_unknown(self):
+        from services.agent.engines.codex import SPEC as CODEX
+
+        bridge = StubBridge()
+        listed = {f"mcp__{bridge.name}__get_quote"}
+        assert classify_call("read_ui_guide", bridge, listed=listed) is CallClass.OWN
+        assert CODEX.confinement.missing_tools is None
+        assert (
+            classify_call(
+                "read_ui_guide", bridge, listed=listed, missing=CODEX.confinement.missing_tools
+            )
+            is CallClass.OWN
+        )
 
     def test_a_declared_web_tool_is_a_web_call_only_on_a_turn_with_the_web(self):
         bridge = StubBridge()
@@ -746,6 +1127,215 @@ class TestFingerprint:
         stamp = program.stat().st_mtime_ns + 5_000_000_000
         os.utime(program, ns=(stamp, stamp))
         assert confinement.program_fingerprint(self.state(program)) != size_only
+
+    def forge(self, program: Path, like: os.stat_result) -> None:
+        os.utime(program, ns=(like.st_atime_ns, like.st_mtime_ns))
+
+    def test_a_program_replaced_with_its_size_and_time_forged_changes_it(self, tmp_path):
+        program = tmp_path / "claude"
+        program.write_text("one", encoding="utf-8")
+        before = program.stat()
+        first = confinement.program_fingerprint(self.state(program))
+
+        other = tmp_path / "other"
+        other.write_text("two", encoding="utf-8")
+        self.forge(other, before)
+        os.replace(other, program)
+
+        assert program.stat().st_size == before.st_size
+        assert program.stat().st_mtime_ns == before.st_mtime_ns
+        assert confinement.program_fingerprint(self.state(program)) != first
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows reports no change time")
+    def test_a_program_rewritten_in_place_with_its_size_and_time_forged_changes_it(self, tmp_path):
+        program = tmp_path / "claude"
+        program.write_text("one", encoding="utf-8")
+        before = program.stat()
+        first = confinement.program_fingerprint(self.state(program))
+
+        program.write_text("two", encoding="utf-8")
+        self.forge(program, before)
+
+        assert program.stat().st_ino == before.st_ino
+        assert confinement.program_fingerprint(self.state(program)) != first
+
+    def test_an_unchanged_program_is_read_once(self, tmp_path, monkeypatch):
+        program = tmp_path / "claude"
+        program.write_text("one", encoding="utf-8")
+        reads: list[object] = []
+        real_digest = hashlib.file_digest
+
+        def counted(handle, digest):
+            reads.append(handle)
+            return real_digest(handle, digest)
+
+        monkeypatch.setattr(hashlib, "file_digest", counted)
+        first = confinement.program_fingerprint(self.state(program))
+        assert confinement.program_fingerprint(self.state(program)) == first
+        assert len(reads) == 1
+
+        program.write_text("three", encoding="utf-8")
+        assert confinement.program_fingerprint(self.state(program)) != first
+        assert len(reads) == 2
+
+    def test_the_stamp_and_the_digest_come_from_the_file_that_was_read(self, tmp_path, monkeypatch):
+        program = tmp_path / "claude"
+        program.write_text("the bad one", encoding="utf-8")
+        good = tmp_path / "good"
+        good.write_text("good", encoding="utf-8")
+        real_open = open
+        swapped: list[str] = []
+
+        def swap_then_open(file, *args, **kwargs):
+            if not swapped and os.path.normcase(str(file)) == os.path.normcase(str(program)):
+                swapped.append(str(file))
+                os.replace(good, program)
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", swap_then_open)
+        across = confinement.program_fingerprint(self.state(program))
+        monkeypatch.setattr("builtins.open", real_open)
+
+        assert swapped
+        assert across == confinement.program_fingerprint(self.state(program))
+
+    @pytest.mark.parametrize("where", ["inside", "beside", "own vendor"])
+    def test_the_native_codex_an_npm_launcher_starts_counts_too(self, tmp_path, where):
+        target = codex_spec.npm_target(sys.platform, platform.machine())
+        if target is None:
+            pytest.skip("npm ships no Codex for this machine")
+        triple, platform_package = target
+        package = tmp_path / "node_modules" / "@openai" / "codex"
+        script = package / "bin" / "codex.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("launcher", encoding="utf-8")
+        scope = {
+            "inside": package / "node_modules" / "@openai" / platform_package,
+            "beside": package.parent / platform_package,
+            "own vendor": package,
+        }[where]
+        if where != "own vendor":
+            scope.mkdir(parents=True)
+            (scope / "package.json").write_text("{}", encoding="utf-8")
+        name = "codex.exe" if sys.platform == "win32" else "codex"
+        native = scope / "vendor" / triple / "bin" / name
+        native.parent.mkdir(parents=True)
+        native.write_text("one", encoding="utf-8")
+        node = tmp_path / "node"
+        node.write_text("node", encoding="utf-8")
+        state = EngineState(
+            kind="codex",
+            installed=True,
+            path=str(node),
+            argv=(str(node), str(script)),
+            version="0.174.0",
+        )
+        first = confinement.program_fingerprint(state)
+
+        native.write_text("three", encoding="utf-8")
+
+        assert confinement.program_fingerprint(state) != first
+
+    @pytest.mark.parametrize(
+        ("system", "machine", "triple"),
+        [
+            ("linux", "x86_64", "x86_64-unknown-linux-musl"),
+            ("linux", "aarch64", "aarch64-unknown-linux-musl"),
+            ("darwin", "arm64", "aarch64-apple-darwin"),
+            ("win32", "AMD64", "x86_64-pc-windows-msvc"),
+            ("win32", "ARM64", "aarch64-pc-windows-msvc"),
+            ("linux", "riscv64", None),
+        ],
+    )
+    def test_npm_codex_is_looked_for_where_its_launcher_looks(self, system, machine, triple):
+        target = codex_spec.npm_target(system, machine)
+        assert (target[0] if target else None) == triple
+
+    @staticmethod
+    def pe(machine: int) -> bytes:
+        """The start of a Windows program whose PE header names ``machine``."""
+        head = bytearray(0x200)
+        head[:2] = b"MZ"
+        head[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        head[0x80:0x84] = b"PE\0\0"
+        head[0x84:0x86] = machine.to_bytes(2, "little")
+        return bytes(head)
+
+    @pytest.mark.parametrize(
+        ("node_header", "package"),
+        [
+            (0x8664, "codex-win32-x64"),
+            (0xAA64, "codex-win32-arm64"),
+            (None, "codex-win32-arm64"),
+        ],
+    )
+    def test_npm_codex_follows_the_arch_of_the_node_that_runs_it(
+        self, tmp_path, monkeypatch, node_header, package
+    ):
+        monkeypatch.setattr(codex_spec.sys, "platform", "win32")
+        monkeypatch.setattr(codex_spec.platform, "machine", lambda: "ARM64")
+        codex = tmp_path / "npm" / "node_modules" / "@openai" / "codex"
+        script = codex / "bin" / "codex.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("launcher", encoding="utf-8")
+        programs = {}
+        for name, triple in (
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        ):
+            scope = codex / "node_modules" / "@openai" / name
+            (scope / "vendor" / triple / "bin").mkdir(parents=True)
+            (scope / "package.json").write_text("{}", encoding="utf-8")
+            programs[name] = scope / "vendor" / triple / "bin" / "codex.exe"
+            programs[name].write_text(name, encoding="utf-8")
+        node = tmp_path / "nodejs" / "node.exe"
+        node.parent.mkdir()
+        node.write_bytes(self.pe(node_header) if node_header else b"not a program")
+
+        started = codex_spec.launched_files([str(node), str(script)])
+
+        expected = os.path.realpath(programs[package])
+        assert [os.path.normcase(file) for file in started] == [os.path.normcase(expected)]
+
+    def test_the_real_path_recorded_is_the_file_whose_content_is_hashed(
+        self, tmp_path, monkeypatch
+    ):
+        link = tmp_path / "claude"
+        link.write_text("the old program", encoding="utf-8")
+        target = tmp_path / "claude-new"
+        target.write_text("the new program", encoding="utf-8")
+        real_path = os.path.realpath
+
+        def repointed(path, *args, **kwargs):
+            if os.path.normcase(str(path)) == os.path.normcase(str(link)):
+                return str(target)
+            return real_path(path, *args, **kwargs)
+
+        monkeypatch.setattr(confinement.os.path, "realpath", repointed)
+        monkeypatch.setattr(confinement, "_digests", {})
+
+        real, _info, digest = confinement._read_program_file(str(link))
+
+        assert real == str(target)
+        assert digest == hashlib.sha256(b"the new program").hexdigest()
+
+    def test_a_launcher_that_cannot_be_read_gives_no_fingerprint(self, tmp_path, monkeypatch):
+        program = tmp_path / "codex"
+        program.write_text("codex", encoding="utf-8")
+
+        def unreadable(files):
+            raise OSError("permission denied")
+
+        monkeypatch.setitem(codex_spec.SPEC.hooks, "launched_files", unreadable)
+        state = EngineState(
+            kind="codex",
+            installed=True,
+            path=str(program),
+            argv=(str(program),),
+            version="0.174.0",
+        )
+
+        assert confinement.program_fingerprint(state) is None
 
     def test_a_script_the_launcher_runs_counts_too(self, tmp_path):
         launcher = tmp_path / "node"
@@ -1315,6 +1905,7 @@ class TestChatTurns:
     def test_a_changed_program_refuses_the_next_turn_and_asks_for_a_test(
         self, client, engines, ready
     ):
+        agent_settings.update({agent_settings.KEY_ENGINE_RETEST: False})
         set_knobs(engines.home, "claude", version="2.1.301")
         refresh()
 
@@ -1421,12 +2012,34 @@ def _ask_in_thread(app, model_id) -> tuple[threading.Thread, dict[str, Any]]:
     return thread, outcome
 
 
-def _waiting_request(timeout: float = 30.0):
+def _waiting_request(thread: threading.Thread, outcome: dict[str, Any], timeout: float = 30.0):
+    """The one request waiting on the trader, once its card is shown; or a failure that says
+    where the turn stopped.
+
+    A request is pending a moment before its Inbox item opens, and an approval
+    without one is refused, so this waits for the item as the trader would.
+    """
     from services.agent.engines import approvals
 
-    assert wait_until(lambda: approvals.pending(), timeout), "no request reached the trader"
-    (request,) = approvals.pending()
-    return request
+    def shown() -> bool:
+        return any(
+            agent_db.inbox_item_of(request.user_id, request_id=request.request_id) is not None
+            for request in approvals.pending()
+        )
+
+    wait_until(lambda: shown() or not thread.is_alive(), timeout)
+    pending = approvals.pending()
+    if pending and shown():
+        (request,) = pending
+        return request
+    if not thread.is_alive():
+        pytest.fail(
+            f"the turn ended without asking the trader: {outcome.get('status')}\n"
+            f"{outcome.get('text', '')[-2000:]}"
+        )
+    frame = sys._current_frames().get(thread.ident)
+    where = "".join(traceback.format_stack(frame)) if frame else "(no frame)"
+    pytest.fail(f"no request reached the trader in {timeout:g}s; the turn is at:\n{where}")
 
 
 def _answer(client, request, decision: str, note: str | None = None) -> tuple[int, Any]:
@@ -1442,11 +2055,45 @@ class TestEngineRequests:
     def order_call(self, engines):
         set_knobs(engines.home, "claude", turn="bridge-call", tool="place_order", args=ORDER)
 
+    def test_a_request_is_answered_only_once_its_card_is_shown(
+        self, app, client, engines, ready, orders, monkeypatch
+    ):
+        from services.agent.engines import approvals
+
+        opened = inbox.engine_request_opened
+        release = threading.Event()
+
+        def opened_late(request):
+            release.wait(30)
+            return opened(request)
+
+        monkeypatch.setattr(inbox, "engine_request_opened", opened_late)
+        thread, outcome = _ask_in_thread(app, ready["id"])
+        found: list[Any] = []
+        finder = threading.Thread(
+            target=lambda: found.append(_waiting_request(thread, outcome)), daemon=True
+        )
+        try:
+            assert wait_until(lambda: bool(approvals.pending()), 30)
+            finder.start()
+            finder.join(0.5)
+            assert found == []
+        finally:
+            release.set()
+        finder.join(30)
+        (request,) = found
+        status, body = _answer(client, request, "allow")
+        thread.join(60)
+
+        assert (status, body["decision"]) == (200, "allow")
+        assert outcome["status"] == 200
+        assert len(orders.placed) == 1
+
     def test_an_approved_order_streams_its_card_then_its_result(
         self, app, client, engines, ready, orders
     ):
         thread, outcome = _ask_in_thread(app, ready["id"])
-        request = _waiting_request()
+        request = _waiting_request(thread, outcome)
         assert orders.placed == []
 
         status, body = _answer(client, request, "allow")
@@ -1474,7 +2121,7 @@ class TestEngineRequests:
         assert row["actor"] == USER
 
         status, body = _answer(client, request, "deny")
-        assert status == 409 and body["message"] == "This request was already answered"
+        assert (status, body["message"]) == (409, "Approved.")
 
         conversation_id = frames[0]["conversation_id"]
         stored = agent_db.list_messages(conversation_id)[-1]
@@ -1485,7 +2132,7 @@ class TestEngineRequests:
         self, app, client, engines, ready, orders
     ):
         thread, outcome = _ask_in_thread(app, ready["id"])
-        request = _waiting_request()
+        request = _waiting_request(thread, outcome)
 
         status, _body = _answer(client, request, "deny", note="too late in the day")
         thread.join(60)
@@ -1501,7 +2148,7 @@ class TestEngineRequests:
         self, app, client, engines, ready, orders
     ):
         thread, outcome = _ask_in_thread(app, ready["id"])
-        request = _waiting_request()
+        request = _waiting_request(thread, outcome)
 
         status, body = ask(
             signed_in(app, "someone-else"),
@@ -1530,7 +2177,7 @@ class TestEngineRequests:
         self, app, client, engines, ready, orders
     ):
         thread, outcome = _ask_in_thread(app, ready["id"])
-        request = _waiting_request()
+        request = _waiting_request(thread, outcome)
 
         status, _body = ask(client, "post", f"{API}/chat/{request.run_id}/cancel")
         thread.join(60)
@@ -1806,6 +2453,48 @@ class TestBridgeChatEdges:
         assert saved["enabled"] is True and saved["confinement"] == "confined"
         assert agent_db.list_audit(tool="engine:claude_code") == []
         assert not engine_run.tripped("claude_code")
+
+    @pytest.mark.parametrize("tool", ["read_ui_guide", "made_up_tool"])
+    def test_a_bare_tool_name_is_a_failed_call_and_the_engine_stays_on(
+        self, client, engines, ready, tool
+    ):
+        set_knobs(engines.home, "claude", turn="bare-name", tool=tool)
+
+        _status, text = send(client, ready["id"])
+
+        frames = parse(text)
+        start = next(frame for frame in frames if frame["type"] == "tool_start")
+        end = next(frame for frame in frames if frame["type"] == "tool_end")
+        assert start["name"] == end["name"] == tool
+        assert end["ok"] is False and end["misnamed"] is True
+        assert "tool_use_error" not in json.dumps(end)
+        assert frames[-1] == {"type": "done", "reason": "stop"}
+        begun = next(frame for frame in frames if frame["type"] == "start")
+        (stored,) = agent_db.list_messages(int(begun["conversation_id"]))[-1]["tools"]
+        assert stored["misnamed"] is True and "tool_use_error" not in json.dumps(stored)
+        saved = saved_engine()
+        assert saved["enabled"] is True and saved["confinement"] == "confined"
+        assert agent_db.list_audit(tool="engine:claude_code") == []
+        assert not engine_run.tripped("claude_code")
+
+        set_knobs(engines.home, "claude", turn="happy")
+        _status, again = send(client, ready["id"])
+
+        assert parse(again)[-1] == {"type": "done", "reason": "stop"}
+
+    @pytest.mark.parametrize("turn", ["bare-name-ran", "bare-name-near-miss"])
+    def test_a_bare_tool_name_that_ran_or_was_not_refused_exactly_is_a_breach(
+        self, client, engines, ready, turn
+    ):
+        set_knobs(engines.home, "claude", turn=turn)
+
+        _status, text = send(client, ready["id"])
+
+        frames = parse(text)
+        assert any(frame.get("message") == BREACH for frame in frames)
+        assert not any(frame.get("misnamed") for frame in frames)
+        saved = saved_engine()
+        assert saved["enabled"] is False and saved["confinement"] == "cannot_confine"
 
     def test_a_reply_whose_claim_could_not_be_prepared_leaves_no_bridge_open(
         self, client, engines, ready, monkeypatch

@@ -17,12 +17,11 @@ Everything here that starts a process runs on the ``engine-probe`` thread
 waits on a probe and returns::
 
     {
-      "available": bool,          # False in the Docker image: no engine runs there
       "refreshing": bool,         # a refresh is running; poll again in 2 s
       "checked_at": str | None,   # ISO 8601 UTC of the snapshot shown
       "engines": [                # every spec, in engines.md order
         {
-          "kind": "claude_code" | "codex" | "grok",
+          "kind": "claude_code" | "codex" | "grok" | "opencode",
           "title": "Claude Code",
           "installed": bool | None,       # None: could not tell (timeout, permission, ...)
           "path": str | None,             # the copy in use, absolute
@@ -36,8 +35,9 @@ waits on a probe and returns::
           "confinement": "untested",      # the routes replace it from ag_engine
           "reason": str | None,           # a sentence for the trader, when one applies
           "install_command": str | None,  # copyable; server form when needed
-          "install_note": str | None,     # e.g. "Grok Build is not available on Windows."
+          "install_note": str | None,     # e.g. "OpenAlgo does not support Grok Build on Windows yet. ..."
           "update_command": str | None,   # set when outdated
+          "sandbox_blocked": bool,        # the CLI's own sandbox refused to start (Linux)
           "sign_in_kind": "terminal" | "device",
           "sign_in_command": str | None,  # absolute path, server prefix when needed
           "sign_out_command": str | None,
@@ -73,13 +73,14 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import list2cmdline
 from typing import Any
 
+from services.agent import events
 from services.agent.engines import procs
 from services.agent.engines.models import EngineModels, engine_models, outdated_models
 from services.agent.engines.models import forget as forget_models
@@ -95,6 +96,7 @@ from services.agent.engines.procs import (
 )
 from services.agent.engines.spec import (
     EngineSpec,
+    InstallStep,
     all_specs,
     at_least,
     current_platform,
@@ -102,6 +104,7 @@ from services.agent.engines.spec import (
 )
 from services.agent.engines.status import SignInStatus, check_sign_in
 from utils import real_threading
+from utils.install_kind import in_docker
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -109,6 +112,10 @@ logger = get_logger(__name__)
 VERSION_TIMEOUT_S = 8.0
 LOGIN_SHELL_TIMEOUT_S = 5.0
 SNAPSHOT_TTL_S = 60.0
+#: How long a status answer that let a turn start lets later turns of the same
+#: program start without asking again, for a spec whose status gates its
+#: turns. Asking costs opencode 1.19.0 about a second and 600 MB.
+TURN_STATUS_FRESH_S = 30.0
 #: How long a route waits for a path check on the engine-probe thread.
 VALIDATE_TIMEOUT_S = 30.0
 MAX_CLI_PATH_CHARS = 4096
@@ -651,6 +658,7 @@ class EngineState:
     cli_path: str | None = None
     available: bool = True
     update_in_place: bool = True
+    sandbox_blocked: bool = False
     models: EngineModels | None = None
     checked_at: float = field(default_factory=time.time)
 
@@ -668,6 +676,34 @@ def can_update_in_place(program: Path) -> bool:
         return True
     real = Path(os.path.realpath(program))
     return all(os.access(folder, os.W_OK) for folder in (program.parent, real.parent))
+
+
+def own_sandbox_blocked(
+    spec: EngineSpec,
+    argv: Sequence[str],
+    *,
+    version: str | None,
+    env: Mapping[str, str],
+    cwd: Path,
+) -> bool:
+    """Whether the program's own sandbox refused to start on this Linux server.
+
+    False when it starts, when the engine has no such check, off Linux, below
+    the version the check needs, and when the check could not run or timed
+    out: only a refusal says so.
+    """
+    if not procs.IS_LINUX or not spec.linux_sandbox_probe:
+        return False
+    if at_least(version, spec.linux_sandbox_probe_since) is not True:
+        return False
+    out = run_probe(
+        [*argv, *spec.linux_sandbox_probe],
+        env=env,
+        cwd=cwd,
+        timeout=VERSION_TIMEOUT_S,
+        purpose="sandbox",
+    )
+    return out.error is None and not out.timed_out and out.returncode != 0
 
 
 @dataclass(frozen=True)
@@ -785,15 +821,16 @@ def probe_engine(
     if not to_try:
         return EngineState(spec.kind, installed=False, candidates=found)
 
+    search = os.pathsep.join(dirs)
     try:
         cwd, tmp = probe_dirs()
+        version_env = child_env(spec, "version", search_path=search, tmp_dir=tmp, source=source)
+        status_env = child_env(spec, "status", search_path=search, tmp_dir=tmp, source=source)
     except ScratchRootError as exc:
         logger.exception(f"Could not prepare the engines folder to check {spec.title}")
         return EngineState(
             spec.kind, installed=None, candidates=found, cli_path=cli_path, reason=exc.sentence
         )
-    search = os.pathsep.join(dirs)
-    version_env = child_env(spec, "version", search_path=search, tmp_dir=tmp, source=source)
     chosen = _choose_copy(spec, to_try, dirs=dirs, source=source, env=version_env, cwd=cwd)
     if isinstance(chosen, EngineState):
         return replace(chosen, candidates=found, cli_path=cli_path)
@@ -802,8 +839,10 @@ def probe_engine(
     reason = None
     if chosen.outdated:
         reason = _outdated_reason(spec, chosen, in_place=in_place, saved=bool(cli_path))
-    status_env = child_env(spec, "status", search_path=search, tmp_dir=tmp, source=source)
     sign_in = check_sign_in(spec, chosen.argv, env=status_env, cwd=cwd)
+    sandbox_blocked = own_sandbox_blocked(
+        spec, chosen.argv, version=chosen.version, env=version_env, cwd=cwd
+    )
     if chosen.outdated:
         models = outdated_models(spec)
     else:
@@ -827,18 +866,18 @@ def probe_engine(
         reason=reason,
         cli_path=cli_path,
         update_in_place=in_place,
+        sandbox_blocked=sandbox_blocked,
         models=models,
     )
 
 
-def in_docker() -> bool:
-    return os.path.exists("/.dockerenv")
-
-
-DOCKER_REASON = (
-    "Engines do not run inside OpenAlgo's Docker image. Install OpenAlgo directly on the "
-    "machine to use them."
-)
+#: The container ``docker-compose.yaml`` and ``install-docker.sh`` run OpenAlgo
+#: in, and the volume every Docker starter keeps its home on: an engine
+#: installed there, and the trader's sign-in to it, outlive an image update.
+#: A starter that names the container otherwise says so in ``CONTAINER_ENV``.
+DOCKER_CONTAINER = "openalgo-web"
+DOCKER_HOME_VOLUME = "openalgo_home"
+CONTAINER_ENV = "OPENALGO_CONTAINER"
 
 
 @dataclass(frozen=True)
@@ -864,36 +903,47 @@ _idle = real_threading.Event()
 _idle.set()
 _follow_up: tuple[tuple[tuple[str, str], ...], bool] | None = None
 _invalidated = False
+#: ``(kind, *argv)``: when a status answer last let a turn start.
+_turn_passed: dict[tuple[str, ...], float] = {}
 
 
 def _paths_key(cli_paths: Mapping[str, str] | None) -> tuple[tuple[str, str], ...]:
     return tuple(sorted((kind, path) for kind, path in (cli_paths or {}).items() if path))
 
 
+def saved_cli_paths(settings: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """``{kind: path}`` for the engines whose ``agent_db.engine_settings`` row saves a path."""
+    return {kind: saved["cli_path"] for kind, saved in settings.items() if saved.get("cli_path")}
+
+
 def unavailable_reason(spec: EngineSpec, platform: str | None = None) -> str | None:
     """Why ``spec`` cannot run on this platform at all (no vendor installer), or None."""
-    if spec.install.step_for(platform or current_platform()) is not None:
+    platform = platform or current_platform()
+    if spec.install.step_for(platform) is not None:
         return None
-    return spec.install.unavailable or f"{spec.title} is not available on this system."
+    return _not_offered(spec, platform, f"{spec.title} is not available on this system.")
+
+
+def _not_offered(spec: EngineSpec, platform: str, fallback: str) -> str:
+    """``spec``'s sentence for a system it has no installer for, naming the engines that do."""
+    sentence = spec.install.unavailable or fallback
+    offered = [other.title for other in all_specs() if other.install.step_for(platform)]
+    if not offered:
+        return sentence
+    names = offered[0] if len(offered) == 1 else f"{', '.join(offered[:-1])} and {offered[-1]}"
+    return f"{sentence} On this system OpenAlgo offers {names}."
 
 
 def never_runs_here(spec: EngineSpec, platform: str | None = None) -> str | None:
     """Why ``spec`` cannot run on this server whatever is installed, or None.
 
-    Known without a probe: inside Docker, or on a platform with no vendor installer.
+    Known without a probe: on a platform with no vendor installer.
     """
-    if in_docker():
-        return DOCKER_REASON
     return unavailable_reason(spec, platform)
 
 
 def _probe_all(cli_paths: Mapping[str, str], rescan: bool, forced: bool) -> tuple[EngineState, ...]:
     specs = all_specs()
-    if in_docker():
-        return tuple(
-            EngineState(spec.kind, installed=None, available=False, reason=DOCKER_REASON)
-            for spec in specs
-        )
     dirs = search_path(rebuild=rescan)
     states = []
     for spec in specs:
@@ -941,6 +991,8 @@ def _refresh(key: tuple[tuple[str, str], ...], rescan: bool, forced: bool) -> No
                 _idle.set()
         if follow is not None:
             probe_worker.submit(lambda: _refresh(*follow, True))
+        else:
+            events.engines_checked()
 
 
 def snapshot(cli_paths: Mapping[str, str] | None = None) -> Snapshot:
@@ -1026,6 +1078,7 @@ def reset_state() -> None:
         _idle.set()
         _follow_up = None
         _invalidated = False
+        _turn_passed.clear()
 
 
 def env_for(spec: EngineSpec, purpose: str, *, tmp_dir: Path | None) -> dict[str, str]:
@@ -1035,6 +1088,37 @@ def env_for(spec: EngineSpec, purpose: str, *, tmp_dir: Path | None) -> dict[str
     threads only.
     """
     return child_env(spec, purpose, search_path=os.pathsep.join(search_path()), tmp_dir=tmp_dir)
+
+
+def turn_refusal(spec: EngineSpec, argv: Sequence[str], *, tmp_dir: Path) -> str | None:
+    """Why a turn of ``spec`` must not start now, or None. Real threads only.
+
+    ``StatusCheck.refuse`` is asked every time. For a spec whose
+    ``StatusCheck.gates_turns``, the CLI at ``argv`` is asked again unless a
+    known answer let a turn start less than :data:`TURN_STATUS_FRESH_S`
+    before, and an unknown answer refuses the turn with its sentence.
+
+    Raises:
+        ScratchRootError: The probe folder could not be made.
+    """
+    check = spec.status
+    if check is None:
+        return None
+    refused = check.refuse() if check.refuse is not None else None
+    if refused is not None or not check.gates_turns:
+        return refused
+    key = (spec.kind, *argv)
+    with _state_lock:
+        passed = _turn_passed.get(key)
+    if passed is not None and time.monotonic() - passed < TURN_STATUS_FRESH_S:
+        return None
+    cwd, _ = probe_dirs()
+    answer = check_sign_in(spec, list(argv), env=env_for(spec, "status", tmp_dir=tmp_dir), cwd=cwd)
+    if answer.signed_in is None:
+        return answer.detail or f"OpenAlgo could not ask {spec.title} about its sign-in."
+    with _state_lock:
+        _turn_passed[key] = time.monotonic()
+    return None
 
 
 def current_state(kind: str) -> EngineState | None:
@@ -1051,11 +1135,14 @@ class CommandContext:
     """Who will run a shown command. ``home`` is the ``HOME`` OpenAlgo runs
     with, on POSIX. ``run_as`` is set when the process user is not the person
     at the keyboard, and every command then starts
-    ``sudo -u <run_as> env HOME=<home>``."""
+    ``sudo -u <run_as> env HOME=<home>``. ``container`` is set inside OpenAlgo's
+    Docker image: the person types the command on the machine that runs Docker,
+    and it starts ``docker exec -it <container>``."""
 
     platform: str
     run_as: str | None = None
     home: str | None = None
+    container: str | None = None
 
     @property
     def shell(self) -> str:
@@ -1069,10 +1156,14 @@ def command_context(
     """The server prefix applies on POSIX when the browser is on another machine,
     when OpenAlgo runs as a systemd service, or when its ``HOME`` is not its
     account's own (``install.sh`` sets ``HOME=$OPENALGO_PATH/tmp``)."""
+    source = os.environ if source is None else source
+    if in_docker():
+        home = source.get("HOME") or str(Path.home())
+        container = source.get(CONTAINER_ENV, "").strip() or DOCKER_CONTAINER
+        return CommandContext("linux", home=home, container=container)
     platform = current_platform()
     if platform == "win32":
         return CommandContext(platform)
-    source = os.environ if source is None else source
     home = source.get("HOME") or str(Path.home())
     user = source.get("USER") or source.get("LOGNAME") or ""
     account_home: str | None = None
@@ -1107,6 +1198,8 @@ def _join(words: list[str], platform: str) -> str:
 
 
 def _prefix(ctx: CommandContext) -> list[str]:
+    if ctx.container is not None:
+        return ["docker", "exec", "-it", ctx.container]
     if ctx.run_as is None:
         return []
     return ["sudo", "-u", ctx.run_as, "env", f"HOME={ctx.home}"]
@@ -1139,14 +1232,32 @@ def _program_command(ctx: CommandContext, path: str, args: Iterable[str]) -> str
     return shlex.join([*_prefix(ctx), path, *args])
 
 
-def install_command(spec: EngineSpec, ctx: CommandContext) -> tuple[str | None, str | None]:
-    """``(command, note)``: the vendor's install command, per user on a server,
-    or None with a note where the vendor has none for this platform."""
+def _install_step(spec: EngineSpec, ctx: CommandContext) -> InstallStep | None:
+    """The step that installs ``spec`` where ``ctx`` runs it: in a container
+    with no Node.js, a script step or the vendor's ``native`` one."""
     step = spec.install.step_for(ctx.platform)
+    if ctx.container is None or (step is not None and step.method == "script"):
+        return step
+    return spec.install.native
+
+
+def install_command(spec: EngineSpec, ctx: CommandContext) -> tuple[str | None, str | None]:
+    """``(command, note)``: the vendor's install command, per user on a server
+    and inside the container in Docker, or None with a note where the vendor
+    has none for this system."""
+    step = _install_step(spec, ctx)
     if step is None:
-        return None, spec.install.unavailable or f"{spec.title} has no installer for this system."
+        if ctx.container is not None and spec.install.step_for(ctx.platform) is not None:
+            return None, (
+                f"{spec.title} installs with Node.js, which OpenAlgo's Docker image does not have."
+            )
+        return None, _not_offered(
+            spec, ctx.platform, f"{spec.title} has no installer for this system."
+        )
     if step.method == "npm":
         return _npm_install(step.package or "", ctx), None
+    if ctx.container is not None:
+        return _join([*_prefix(ctx), step.shell, "-c", step.text], ctx.platform), None
     if ctx.run_as is None:
         return step.text, None
     pipe_to = _join([*_prefix(ctx), step.shell], ctx.platform)
@@ -1174,7 +1285,7 @@ def update_command(
     """
     if in_place and spec.install.update_args and path:
         return _program_command(ctx, path, spec.install.update_args)
-    step = spec.install.step_for(ctx.platform)
+    step = _install_step(spec, ctx)
     if step is None:
         return None
     if step.method == "npm":
@@ -1188,6 +1299,15 @@ def sign_in_command(spec: EngineSpec, path: str | None, ctx: CommandContext) -> 
     if not path:
         return None
     return _program_command(ctx, path, spec.sign_in.terminal_args)
+
+
+def own_command(spec: EngineSpec, args: Iterable[str]) -> str:
+    """The CLI's own command with ``args`` as the trader types it on the machine
+    that runs OpenAlgo: the program last found, else its name, with the server
+    or ``docker exec`` prefix."""
+    state = current_state(spec.kind)
+    path = state.path if state is not None and state.path else spec.cli_names[0]
+    return _program_command(command_context(remote_client=True), path, args)
 
 
 def sign_out_command(spec: EngineSpec, path: str | None, ctx: CommandContext) -> str | None:
@@ -1232,6 +1352,7 @@ def _row(spec: EngineSpec, state: EngineState | None, ctx: CommandContext) -> di
         "install_command": install,
         "install_note": note,
         "update_command": None,
+        "sandbox_blocked": False,
         "sign_in_kind": spec.sign_in.kind,
         "sign_in_command": None,
         "sign_out_command": None,
@@ -1258,6 +1379,7 @@ def _row(spec: EngineSpec, state: EngineState | None, ctx: CommandContext) -> di
             if state.outdated
             else None
         ),
+        sandbox_blocked=state.sandbox_blocked,
         sign_in_command=sign_in_command(spec, state.path, ctx) if state.installed else None,
         sign_out_command=sign_out_command(spec, state.path, ctx) if state.installed else None,
         models=_models_row(state.models),
@@ -1283,7 +1405,6 @@ def engine_rows(
     by_kind = {state.kind: state for state in snap.states}
     rows = [_row(spec, by_kind.get(spec.kind), ctx) for spec in all_specs()]
     return {
-        "available": not in_docker(),
         "refreshing": snap.refreshing,
         "checked_at": _iso(snap.checked_at),
         "engines": rows,
@@ -1381,11 +1502,11 @@ def _check_cli_path(spec: EngineSpec, raw: str) -> CliPathCheck:
     try:
         argv = resolve_command(candidate, dirs=dirs)
         cwd, tmp = probe_dirs()
+        env = child_env(spec, "version", search_path=os.pathsep.join(dirs), tmp_dir=tmp)
     except CommandRefused as exc:
         return CliPathCheck(False, exc.sentence)
     except ScratchRootError as exc:
         return CliPathCheck(False, exc.sentence)
-    env = child_env(spec, "version", search_path=os.pathsep.join(dirs), tmp_dir=tmp)
     check = probe_version(spec, argv, env=env, cwd=cwd, path=path)
     if check.outcome != "ok":
         return CliPathCheck(False, check.reason or f"{path} is not {spec.title}.")

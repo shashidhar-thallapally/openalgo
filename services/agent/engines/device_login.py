@@ -61,6 +61,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from services.agent import events
 from services.agent.engines import discovery, procs
 from services.agent.engines.spec import ENGINE_KINDS, EngineSpec, SignIn, get_spec
 from services.agent.engines.status import SignInStatus, check_sign_in
@@ -291,7 +292,9 @@ def _ready_argv(spec: EngineSpec, *, signing_in: bool) -> tuple[str, ...]:
             f"OpenAlgo has not checked {title} yet. Choose Check again, then try once more.",
         )
     if not state.available:
-        raise SignInRefused("unavailable", state.reason or discovery.DOCKER_REASON)
+        raise SignInRefused(
+            "unavailable", state.reason or f"{title} is not available on this server."
+        )
     if state.installed is not True or not state.argv:
         if state.installed is False:
             sentence = (
@@ -549,6 +552,7 @@ def _end(op: _Op, state: str, message: str) -> bool:
         op.status = LoginStatus(op.kind, state, op.flow_id, message=message)
     op.shown.set()
     logger.info(f"{op.spec.title}'s sign-in ended: {state}")
+    events.sign_in_moved(op.kind)
     return True
 
 
@@ -582,6 +586,7 @@ def _show(op: _Op, prompt: Prompt) -> None:
             message="",
         )
     op.shown.set()
+    events.sign_in_moved(op.kind)
 
 
 def _dirs(op: _Op) -> tuple[Path, Path] | None:

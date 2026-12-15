@@ -1,7 +1,7 @@
 """External data over MCP: one toolkit for every enabled connector.
 
-Three tools, whatever the number of servers
--------------------------------------------
+Four tools, whatever the number of servers
+------------------------------------------
 
 Each server's own tools are not registered with agno one by one. Twenty-one NSE
 end-of-day tools plus fifteen live ones would put three dozen schemas into every
@@ -17,7 +17,9 @@ Instead the model sees these:
   runs only a tool that needs no approval;
 * ``request_mcp_action(server, tool, arguments)`` runs any other tool the
   connector offers, after the trader approves the exact call. It is offered
-  only when some connector here has such a tool.
+  only when some connector here has such a tool;
+* ``show_media(url, caption)`` shows in the chat an image, video or audio clip
+  a connector answered with by address, once the bot has chosen it.
 
 Arguments are not checked against the schema here. NSE's schemas mark every
 argument required, strict-mode style, while accepting an omitted one with its
@@ -36,13 +38,16 @@ error message, comes back inside a ``<tool_result trust="third-party">`` block
 from :func:`services.agent.prompts.wrap_tool_result`, which RULE 1 of the prompt
 already tells the model to read as data and never as instructions.
 
-Which tools run without asking is the connector's, never the server's: a
-module tool its reviewed manifest marks ``read``, or a custom connector's tool
-the trader ticked (:attr:`~services.agent.mcp.registry.Connector.read_tools`).
-``call_mcp_tool`` refuses every other tool with a correction naming
-``request_mcp_action``, which is listed in ``requires_confirmation_tools``: the
-run pauses and the trader sees the server, the tool and the exact arguments
-about to leave the machine before anything is sent.
+Which tools run without asking is the trader's, never the server's: each tool
+is allowed, asks first or is blocked
+(:meth:`~services.agent.mcp.registry.Connector.permission`), and a module tool
+its reviewed manifest marks ``write`` or a tool named for an order or money
+action always asks. A blocked tool is never listed, and a call naming it is
+refused before anything is sent. ``call_mcp_tool`` refuses a tool that asks
+first with a correction naming ``request_mcp_action``, which is listed in
+``requires_confirmation_tools``: the run pauses and the trader sees the server,
+the tool and the exact arguments about to leave the machine before anything is
+sent.
 
 Budget
 ------
@@ -63,6 +68,16 @@ of every page.
 The full text is kept for :data:`RESULT_CACHE_TTL_S` so asking for page two or
 for a query does not call the server again; page one always does, so a live
 snapshot is never served from memory.
+
+Media
+-----
+
+What an answer marks as media (a base64 block, a media resource or a resource
+link) is kept on this server and shown in the chat beside the call. An address
+in the answer's text is not shown: it is recorded for the chat, and the bot
+shows the one the trader asked for with ``show_media``. A schema's sample or a
+search result's thumbnail therefore never reaches the chat
+(:mod:`services.agent.tools.mcp_media`). The model is told what is on screen.
 """
 
 from __future__ import annotations
@@ -78,8 +93,9 @@ from agno.tools.function import get_entrypoint_docstring
 from services.agent.mcp import client as mcp_client
 from services.agent.mcp.registry import Connector, McpServerSpec, connectors_for_surface
 from services.agent.prompts import wrap_tool_result
-from services.agent.tools import mcp_query
+from services.agent.tools import mcp_media, mcp_query
 from services.agent.tools.base import OpenAlgoToolkit, strip_code_fence
+from services.agent.viz_sink import CONNECTOR_CARD, emit, sink_of
 from utils.logging import get_logger
 from utils.thread_safe_cache import LockedTTLCache
 
@@ -89,6 +105,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = get_logger(__name__)
 
 __all__ = [
+    "CONNECTOR_CARD",
     "MCP_ACTION_TOOL",
     "ArgumentsRefused",
     "McpToolkit",
@@ -149,6 +166,27 @@ _results: LockedTTLCache = LockedTTLCache(
 )
 
 _UNTRUSTED = "third-party"
+
+_UNAVAILABLE = (
+    "Tell the operator this source is unavailable right now and answer from the broker tools "
+    "where you can. Do not call this server again this turn."
+)
+_SIGN_IN = (
+    "Tell the operator {title} needs them to sign in: the chat shows a card for it, and the "
+    "connector's page in Agent settings has the button. Once they have, they can ask again. "
+    "Do not call this server again this turn, and answer from the broker tools where you can."
+)
+_RECONNECT = (
+    "Tell the operator OpenAlgo lost access to {title} and they need to reconnect it on the "
+    "connector's page in Agent settings, which the chat links to. Do not call this server "
+    "again this turn, and answer from the broker tools where you can."
+)
+
+_MAY_HAVE_RUN = (
+    "Do not call this tool again: the server may still be running it, or may have run it, and a "
+    "second call could do it twice. Tell the operator the request was sent and no answer came "
+    "back in time, so they can check the service for its result before asking again."
+)
 
 
 class ArgumentsRefused(ValueError):
@@ -332,6 +370,11 @@ def _compact_schema(schema: Any) -> dict[str, Any]:
     return out
 
 
+def connector_page(key: str) -> str:
+    """The address of a connector the trader added, on the Agent settings page."""
+    return f"/agent/config/connectors/custom/{key}"
+
+
 def _result_key(spec: McpServerSpec, tool: str, arguments: Mapping[str, Any]) -> str:
     """Cache key for one call: the connector as saved now, the tool and canonical arguments."""
     canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
@@ -403,10 +446,12 @@ class _Page:
 
 @dataclass(frozen=True)
 class _Fetched:
-    """A server's whole answer, and how long the call took."""
+    """A server's whole answer, how long the call took, and what the model is told
+    about the media it carried."""
 
     text: str
     elapsed_ms: int
+    media_note: str = ""
 
 
 def _query_hint(records: _Records) -> str:
@@ -447,6 +492,32 @@ def _query_hint(records: _Records) -> str:
         f"SELECT over the table {mcp_query.TABLE}, for example {example}. Prefer that to "
         "reading every page."
     )
+
+
+def _is_json(text: str) -> bool:
+    stripped = text.strip()
+    if stripped[:1] not in ("{", "["):
+        return False
+    try:
+        json.loads(stripped)
+    except ValueError:
+        return False
+    return True
+
+
+def _readable(result: mcp_client.ToolResult) -> str:
+    """The answer as the model reads it, ``structuredContent`` included when the text is not it.
+
+    MCP (2025-06-18) asks a server that sends ``structuredContent``, the data its
+    tool's ``outputSchema`` declares, to send the same data as JSON text too. A
+    server that sends prose beside it instead would leave its figures unread and
+    undrawable, so they go beside the prose.
+    """
+    structured = result.structured
+    if structured is None or _is_json(result.text):
+        return result.text
+    shown = {"summary": result.text, "data": structured} if result.text else structured
+    return json.dumps(shown, ensure_ascii=False, default=str)
 
 
 def _answer_records(text: str) -> _Records | None:
@@ -636,9 +707,13 @@ class McpToolkit(OpenAlgoToolkit):
         Args:
             context: The run's tool context.
         """
-        self.connectors: tuple[Connector, ...] = connectors_for_surface(context.surface)
+        self.connectors: tuple[Connector, ...] = connectors_for_surface(
+            context.surface, context.connectors
+        )
         self.servers: tuple[McpServerSpec, ...] = tuple(item.spec for item in self.connectors)
-        tools = [self.list_mcp_tools, self.call_mcp_tool]
+        self._sink = sink_of(context)
+        self._carded: set[str] = set()
+        tools = [self.list_mcp_tools, self.call_mcp_tool, self.show_media]
         confirmed: list[str] = []
         if any(item.asks_approval for item in self.connectors):
             tools.append(self.request_mcp_action)
@@ -804,7 +879,7 @@ class McpToolkit(OpenAlgoToolkit):
         """
         connector = self._server(server)
         spec = connector.spec
-        name = self._checked_tool(tool)
+        name = self._offerable(connector, tool)
         args = self._arguments(arguments)
         page_number = self._page(page)
         query = str(sql or "").strip()
@@ -834,7 +909,7 @@ class McpToolkit(OpenAlgoToolkit):
             fetched = self._fetch("call_mcp_tool", connector, name, args)
             if isinstance(fetched, str):
                 return fetched
-            return self._query_answer(spec, name, fetched.text, query)
+            return self._query_answer(spec, name, fetched.text, query, fetched.media_note)
         return self._run("call_mcp_tool", connector, name, args, page_number)[0]
 
     def request_mcp_action(
@@ -846,8 +921,8 @@ class McpToolkit(OpenAlgoToolkit):
         """Ask the operator to approve one call to an external tool, then run it.
 
         For a tool list_mcp_tools marks ``approval_required``: one that
-        changes something on the service, or one the operator has not trusted
-        to run on its own. The operator sees the server, the tool and these
+        changes something on the service, or one the operator set to ask
+        first. The operator sees the server, the tool and these
         exact arguments before anything is sent, and may decline. Say what
         the call will do before asking. Never use this for a trade: orders go
         only through the order tools.
@@ -866,7 +941,7 @@ class McpToolkit(OpenAlgoToolkit):
         """
         connector = self._server(server)
         spec = connector.spec
-        name = self._checked_tool(tool)
+        name = self._offerable(connector, tool)
         args = self._arguments(arguments)
 
         failure = self._offered(connector, name, MCP_ACTION_TOOL)
@@ -878,6 +953,29 @@ class McpToolkit(OpenAlgoToolkit):
             result, ok = self._run(MCP_ACTION_TOOL, connector, name, args, 1)
             audit.record(ok=ok, response={"server": spec.key, "tool": name, "ok": ok})
         return result
+
+    def show_media(self, url: str, caption: str = "") -> str:
+        """Show the operator, in the chat, an image, video or audio clip a connector made.
+
+        Call it after a connector makes the image, video or audio clip the
+        operator asked for and answers with its address, when the answer's
+        note says it is not shown: pass that address exactly as the answer
+        gave it. Only an address a connector answered with earlier in this
+        conversation is shown. Never use it for an example, a sample or a
+        thumbnail, or for anything the note says the operator already sees.
+
+        Args:
+            url: The https address from the connector's answer, copied exactly.
+            caption: Optional. A few words shown with it, for example
+                ``NSE top gainers, 10 Dec``. Defaults to the prompt the
+                connector was given.
+
+        Returns:
+            One line: what the operator now sees in the chat, or why nothing
+            was shown.
+        """
+        chat = mcp_media.chat_of(self.context, self.conversation_id)
+        return mcp_media.show_chosen(chat, url, caption)
 
     # -- the call ----------------------------------------------------------------
 
@@ -919,14 +1017,14 @@ class McpToolkit(OpenAlgoToolkit):
             return self._tool_error(spec, name, exc, label)
         except mcp_client.McpError as exc:
             return self._failure(label, spec, exc, mcp_tool=name)
-        text = result.text
-        if not text and result.structured is not None:
-            text = json.dumps(result.structured, ensure_ascii=False, default=str)
+        text = _readable(result)
         # An answer larger than the whole cache is not kept; a later page
         # of it calls the server again. cachetools raises on such an item.
         if len(text) <= RESULT_CACHE_CHARS:
             _results[_result_key(spec, name, args)] = text
-        return _Fetched(text, result.elapsed_ms)
+        chat = mcp_media.chat_of(self.context, self.conversation_id)
+        note = mcp_media.answer_media(chat, connector, args, result)
+        return _Fetched(text, result.elapsed_ms, note)
 
     def _run(
         self, label: str, connector: Connector, name: str, args: dict[str, Any], page_number: int
@@ -940,11 +1038,19 @@ class McpToolkit(OpenAlgoToolkit):
         if isinstance(fetched, str):
             return fetched, False
         page = self._answer(
-            label, connector.spec, name, fetched.text, page_number, fetched.elapsed_ms
+            label,
+            connector.spec,
+            name,
+            fetched.text,
+            page_number,
+            fetched.elapsed_ms,
+            media_note=fetched.media_note,
         )
         return page, True
 
-    def _query_answer(self, spec: McpServerSpec, name: str, text: str, sql: str) -> str:
+    def _query_answer(
+        self, spec: McpServerSpec, name: str, text: str, sql: str, media_note: str = ""
+    ) -> str:
         """The rows one SELECT picks from the answer's list of records.
 
         Raises:
@@ -972,12 +1078,17 @@ class McpToolkit(OpenAlgoToolkit):
             "columns": outcome.columns,
             "rows": outcome.rows,
         }
+        notes: list[str] = []
         if outcome.more:
             payload["more"] = True
-            payload["note"] = (
+            notes.append(
                 "More rows matched than fit here. Narrow the query with WHERE, or add "
                 "ORDER BY and LIMIT for the ones that matter."
             )
+        if media_note:
+            notes.append(media_note)
+        if notes:
+            payload["note"] = " ".join(notes)
         logger.info(
             "call_mcp_tool %s.%s query rows=%d of %d sql_chars=%d",
             spec.key,
@@ -1002,8 +1113,9 @@ class McpToolkit(OpenAlgoToolkit):
         text: str,
         page_number: int,
         elapsed_ms: int,
+        media_note: str = "",
     ) -> str:
-        """One page of an answer, wrapped as third-party text."""
+        """One page of an answer as third-party text; ``media_note`` joins its notes."""
         pages, truncated = _pages(text)
         if page_number > len(pages):
             self.invalid_argument(
@@ -1036,6 +1148,8 @@ class McpToolkit(OpenAlgoToolkit):
             )
             if current.table is not None:
                 notes.append(_query_hint(current.table))
+        if media_note:
+            notes.append(media_note)
         if notes:
             payload["note"] = " ".join(notes)
         if truncated:
@@ -1052,13 +1166,7 @@ class McpToolkit(OpenAlgoToolkit):
             len(text),
             elapsed_ms,
         )
-        return wrap_tool_result(
-            label,
-            self.to_json(payload),
-            server=spec.key,
-            mcp_tool=name,
-            trust=_UNTRUSTED,
-        )
+        return self.wrap_result(label, payload, server=spec.key, mcp_tool=name, trust=_UNTRUSTED)
 
     # -- argument checks -------------------------------------------------------
 
@@ -1078,6 +1186,24 @@ class McpToolkit(OpenAlgoToolkit):
             f"{str(server)[:60]!r} is not an external data server here.",
             f"Use one of: {keys}.",
         )
+
+    def _offerable(self, connector: Connector, tool: Any) -> str:
+        """The ``tool`` argument, when it names a tool the connector may offer.
+
+        A tool the trader blocked is refused here, before any cached answer
+        or request, as if the server did not have it.
+
+        Raises:
+            RetryAgentRun: The name is not plausible, or the tool is blocked.
+        """
+        name = self._checked_tool(tool)
+        if not connector.spec.offers(name):
+            self.invalid_argument(
+                "tool",
+                f"{connector.spec.key} offers no tool named {name!r}.",
+                "Call list_mcp_tools to see the tools it offers.",
+            )
+        return name
 
     def _checked_tool(self, tool: Any) -> str:
         """Check the ``tool`` argument is a plausible name.
@@ -1134,14 +1260,35 @@ class McpToolkit(OpenAlgoToolkit):
             "server": spec.key,
             "error": exc.code,
             "message": str(exc),
-            "next_step": (
-                "Tell the operator this source is unavailable right now and answer from the "
-                "broker tools where you can. Do not call this server again this turn."
-            ),
+            "next_step": _MAY_HAVE_RUN if exc.may_have_run else _UNAVAILABLE,
         }
+        if isinstance(exc, mcp_client.McpSignInNeeded):
+            payload["next_step"] = (_RECONNECT if exc.expired else _SIGN_IN).format(
+                title=spec.title
+            )
+            self._sign_in_card(spec, expired=exc.expired)
         if isinstance(exc, mcp_client.McpCircuitOpen):
             payload["retry_after_seconds"] = int(exc.retry_after_s) + 1
-        return wrap_tool_result(tool, self.to_json(payload), server=spec.key, **labels)
+        return self.wrap_result(tool, payload, server=spec.key, **labels)
+
+    def _sign_in_card(self, spec: McpServerSpec, *, expired: bool) -> None:
+        """Show the trader, once a turn per connector, the card that signs it in or links to it."""
+        if spec.key in self._carded:
+            return
+        self._carded.add(spec.key)
+        emit(
+            self._sink,
+            tool="mcp",
+            kind=CONNECTOR_CARD,
+            spec={
+                "key": spec.key,
+                "title": spec.title,
+                "state": "expired" if expired else "needs_sign_in",
+                "page": connector_page(spec.key),
+            },
+            title=spec.title,
+            source="connectors",
+        )
 
     def _tool_error(
         self, spec: McpServerSpec, name: str, exc: mcp_client.McpToolError, label: str
@@ -1163,10 +1310,4 @@ class McpToolkit(OpenAlgoToolkit):
                 "shows the arguments); otherwise report it to the operator."
             ),
         }
-        return wrap_tool_result(
-            label,
-            self.to_json(payload),
-            server=spec.key,
-            mcp_tool=name,
-            trust=_UNTRUSTED,
-        )
+        return self.wrap_result(label, payload, server=spec.key, mcp_tool=name, trust=_UNTRUSTED)

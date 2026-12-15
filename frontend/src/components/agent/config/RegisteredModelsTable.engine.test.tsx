@@ -1,25 +1,26 @@
 /**
- * An engine row in the model list never offers to become the default. An
- * engine answers only in the Agent chat, so a default that names one would
- * leave every other surface with nothing to run on; the server refuses it too.
- * Its Edit offers only what the server changes on one.
+ * An engine row in the model list offers to become the default once its test
+ * passed, as an API row does: new chats, chat apps and routines then run on
+ * it. Its Edit offers only what the server changes on one.
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactElement } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentModel } from '@/api/agent'
-import { fireEvent, render, screen, userEvent, within } from '@/test/test-utils'
+import { fireEvent, render, screen, userEvent, waitFor, within } from '@/test/test-utils'
 import { RegisteredModelsTable } from './RegisteredModelsTable'
 
 let models: AgentModel[] = []
 
 const updateModel = vi.hoisted(() => vi.fn())
+const setDefaultModel = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/agent', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/api/agent')>()),
   listModels: async () => models,
   updateModel,
+  setDefaultModel,
   getChatGptStatus: async () => {
     throw new Error('Not Found')
   },
@@ -68,27 +69,53 @@ const claudeRow = (overrides: Partial<AgentModel> = {}) =>
 beforeEach(() => {
   models = []
   updateModel.mockReset()
+  setDefaultModel.mockReset()
 })
 
 describe('RegisteredModelsTable and engine rows', () => {
-  it('keeps the default control off for a ready engine row and on for an API row', async () => {
-    models = [
-      model(),
-      model({
-        id: 2,
-        provider_kind: 'engine',
-        model_name: 'claude_code/default',
-        display_name: 'Claude Code: its default model',
-        has_api_key: false,
-      }),
-    ]
+  it('offers the default to an engine row whose test passed, and makes it the default', async () => {
+    models = [model({ is_default: true }), claudeRow()]
+    setDefaultModel.mockResolvedValue(claudeRow({ is_default: true }))
+    const user = userEvent.setup()
     wrap(<RegisteredModelsTable />)
 
     const engine = await screen.findByRole('radio', {
-      name: 'An engine answers only in the Agent chat, so it cannot be the default model',
+      name: 'Make Claude Code: its default model the default model',
     })
-    expect(engine).toBeDisabled()
-    expect(screen.getByRole('radio', { name: 'Make GPT-5.4 the default model' })).toBeEnabled()
+    expect(engine).toBeEnabled()
+    await user.click(engine)
+
+    await waitFor(() => expect(setDefaultModel).toHaveBeenCalledWith(2))
+  })
+
+  it('keeps the default control off for an engine row whose test has not passed', async () => {
+    models = [
+      model({ is_default: true }),
+      claudeRow({ last_test_ok: false }),
+      claudeRow({ id: 3, model_name: 'codex/default', display_name: 'Codex', enabled: false }),
+    ]
+    wrap(<RegisteredModelsTable />)
+
+    expect(
+      await screen.findByRole('radio', { name: 'Test this model before making it the default' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('radio', { name: 'Enable this model before making it the default' })
+    ).toBeDisabled()
+  })
+
+  it('says under the table that an engine can be the default, and where it answers', async () => {
+    models = [claudeRow()]
+    wrap(<RegisteredModelsTable />)
+
+    expect(
+      await screen.findByText(/which for an engine is its safety test on the program installed now/)
+    ).toBeVisible()
+    expect(
+      screen.getByText(/routines and the chart assistant; only voice still needs an API model/)
+    ).toBeVisible()
+    expect(screen.queryByText(/the chart assistant and voice still need/)).toBeNull()
+    expect(screen.queryByText(/an engine cannot be the default/)).toBeNull()
   })
 
   it("says before an engine row's Test runs that it is the safety test and what it costs", async () => {
@@ -144,7 +171,7 @@ describe('RegisteredModelsTable and engine rows', () => {
     fireEvent.keyDown(within(dialog).getByRole('combobox', { name: 'Default reasoning effort' }), {
       key: 'ArrowDown',
     })
-    fireEvent.click(await screen.findByRole('option', { name: 'high' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'High' }))
     await user.click(within(dialog).getByRole('button', { name: 'Save changes' }))
 
     expect(updateModel).toHaveBeenCalledWith(2, {
@@ -152,5 +179,22 @@ describe('RegisteredModelsTable and engine rows', () => {
       enabled: false,
       default_reasoning_effort: 'high',
     })
+  })
+
+  it("sets an engine model's reasoning from its row, in the words the chat uses", async () => {
+    models = [claudeRow({ supports_reasoning: true })]
+    updateModel.mockResolvedValue(claudeRow({ supports_reasoning: true }))
+    wrap(<RegisteredModelsTable />)
+
+    const reasoning = await screen.findByRole('combobox', {
+      name: 'Reasoning for Claude Code: its default model',
+    })
+    expect(reasoning).toHaveTextContent('Auto')
+    fireEvent.keyDown(reasoning, { key: 'ArrowDown' })
+    fireEvent.click(await screen.findByRole('option', { name: 'Medium' }))
+
+    await waitFor(() =>
+      expect(updateModel).toHaveBeenCalledWith(2, { default_reasoning_effort: 'medium' })
+    )
   })
 })
