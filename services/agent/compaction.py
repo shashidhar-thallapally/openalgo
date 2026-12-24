@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeGuard
 
 from database import agent_db
@@ -401,9 +401,13 @@ def _prompt(work: _Work) -> str:
     return "\n\n".join(parts)
 
 
-def _ask(model: Any, prompt: str, conversation_id: int) -> str:
+def _ask(model: Any, prompt: str, conversation_id: int, *, by: str) -> str:
     return ask_once(
-        model, instructions=SUMMARY_INSTRUCTIONS, prompt=prompt, conversation_id=conversation_id
+        model,
+        instructions=SUMMARY_INSTRUCTIONS,
+        prompt=prompt,
+        conversation_id=conversation_id,
+        source=usage_ledger.SOURCE_YOU if by == BY_HAND else usage_ledger.FOLLOW,
     )
 
 
@@ -413,9 +417,11 @@ def ask_once(
     instructions: str,
     prompt: str,
     conversation_id: int,
+    source: str | usage_ledger.Follow | None,
     kind: str = usage_ledger.COMPACTION,
 ) -> str:
-    """One model call for a chat outside its turns, its tokens booked as ``kind``.
+    """One model call for a chat outside its turns, its tokens booked as ``kind``, from
+    ``source`` (:func:`usage_ledger.book`).
 
     Runs on a real thread: it is a network call. Streamed, because a ChatGPT
     plan model answers on the streaming path only.
@@ -447,7 +453,11 @@ def ask_once(
                 text.append(response.content)
     finally:
         usage_ledger.book_summary(
-            getattr(model, "id", None), spent, conversation_id=conversation_id, kind=kind
+            getattr(model, "id", None),
+            spent,
+            conversation_id=conversation_id,
+            source=source,
+            kind=kind,
         )
     return "".join(text).strip()
 
@@ -479,7 +489,7 @@ def fold(conversation_id: int, model_id: int | str | None, *, keep: int, by: str
         return None
     prompt = _prompt(work)
     try:
-        summary = _ask(_summary_model(model_id, prompt), prompt, conversation_id)
+        summary = _ask(_summary_model(model_id, prompt), prompt, conversation_id, by=by)
     except Exception:
         logger.exception(f"Could not summarise the earlier turns of conversation {conversation_id}")
         return None
@@ -655,6 +665,25 @@ _fresh_lock = real_threading.Lock()
 #: The newest fresh start of each chat, kept for its undo until another
 #: replaces it, it is undone, or OpenAlgo stops.
 _fresh_starts: dict[int, _FreshStart] = {}
+#: The engine session each undo running now writes back, by chat.
+_giving_back: dict[int, str] = {}
+
+
+def undoable_engine_sessions() -> set[str]:
+    """The engine sessions a fresh start in this process may still give back."""
+    with _fresh_lock:
+        held = [fresh.had.engine_session_id for fresh in _fresh_starts.values()]
+        held += _giving_back.values()
+    return {session for session in held if session}
+
+
+def replace_undoable_engine_session(original: str, fork: str) -> None:
+    """Have the undo of a fresh start give back ``fork`` in place of ``original``."""
+    with _fresh_lock:
+        for chat_id, fresh in list(_fresh_starts.items()):
+            if fresh.had.engine_session_id == original:
+                had = replace(fresh.had, engine_session_id=fork)
+                _fresh_starts[chat_id] = replace(fresh, had=had)
 
 
 def refusal_by_hand(conversation_id: int) -> str | None:
@@ -750,12 +779,19 @@ def undo_fresh_start(conversation_id: int, message_id: int) -> str:
     try:
         with _fresh_lock:
             fresh = _fresh_starts.get(conversation_id)
-        if fresh is None or fresh.divider_id != message_id:
-            return REFUSED_UNDO_GONE
-        if not agent_db.undo_fresh_start(conversation_id, message_id, fresh.had):
-            return REFUSED_UNDO_GONE
+            if fresh is None or fresh.divider_id != message_id:
+                return REFUSED_UNDO_GONE
+            if fresh.had.engine_session_id:
+                _giving_back[conversation_id] = fresh.had.engine_session_id
+        try:
+            if not agent_db.undo_fresh_start(conversation_id, message_id, fresh.had):
+                return REFUSED_UNDO_GONE
+        finally:
+            with _fresh_lock:
+                _giving_back.pop(conversation_id, None)
         with _fresh_lock:
-            if _fresh_starts.get(conversation_id) == fresh:
+            now = _fresh_starts.get(conversation_id)
+            if now is not None and now.divider_id == fresh.divider_id:
                 del _fresh_starts[conversation_id]
         return ""
     finally:

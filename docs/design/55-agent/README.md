@@ -1023,6 +1023,31 @@ month, not in a bot's journal. `GET /agent/api/usage` returns the month. Not
 booked yet: the browser's realtime voice session, which talks to the provider
 directly, and the model Test.
 
+**Each row also keeps its `source`**, who or what started the work: `you` (the
+Agent page and the /trading panel, an engine's safety Test, a summary asked for
+by hand), `routine` (a routine's schedule, check, webhook or order event, and a
+bot's check-backs and watches), `chat_app` (Telegram and WhatsApp) or `bot`
+(another bot handing work on). The turn's entry decides it
+(`blueprints/agent.py` `_usage_source`, `usage_ledger.source_of`), and a turn
+whose origin has no source is booked as not recorded. Work that continues other
+work books `usage_ledger.FOLLOW`: a resumed run takes its first part's source and
+an automatic summary or noticing pass its chat's latest answer's. Rows from
+before the column read as "Not recorded", except safety Tests, which are given
+`you`. The app adds the column and its indexes when it starts
+(`database/agent_usage_db.py` `settle_source_column`), as does
+`upgrade/migrate_agent.py`, so an install updated by a plain `git pull` keeps
+booking its usage.
+
+**The Usage page** (Agent settings, Usage; `GET /agent/api/usage/week?weeks_ago=N`,
+`blueprints/agent_usage.py`, `services/agent/usage_report.py`) shows one IST week,
+Monday to Sunday, up to 52 weeks back, with the month's API spend kept beside
+it: totals, tokens per day stacked by source, billed tokens against tokens on
+your plan per day, and each bot's tokens, API spend and runs. Plan and engine
+tokens are "on your plan", with no per-token cost. The same figures as text are
+the usage report: the `usage_report` tool (offered to every bot, on every
+surface and on engines) gives it to a routine to send to a channel, and
+`/usage` in Telegram or WhatsApp answers with this week's.
+
 **The monthly spend limit** (`monthly_spend_limit_usd`, zero by default, which
 is no limit; `services/agent/spend_cap.py`) is checked before an API-model chat
 turn opens its conversation row, so a refused turn leaves nothing behind. Once
@@ -2569,8 +2594,10 @@ bring the order tools: `SkillSpec` refuses `orders` when it is built, and only
 
 **Learned skills switch too.** Each skill a bot learned has its own switch on
 the Skills page. An off one is not in the index and cannot be read, and stays
-editable and deletable in Memory. A new learned skill starts on, unless the
-latest change to its name is the bot deleting it while it was off; then it
+editable and deletable in Memory. A new learned skill starts on, unless it
+remakes one the bot deleted while it was off: the latest change to that name
+is the bot's delete, and the new skill has its name, a near form of it
+(`trade-plans` or `tradeplan` for `trade-plan`) or its description. Then it
 starts off and the bot's reply says so (`agent_db.SKILL_STORED_OFF`). The
 trader's own delete clears that. Its history keeps `enabled` false for an off
 skill, so an Undo of a delete brings it back off.
@@ -3632,8 +3659,12 @@ job and instructions, and a new chat names its bot with `bot_id`, in its first
 
 ### The chat page
 
-The sidebar lists the bots, the built-in bot first, each with its chats under
-it, newest first. A bot's chats are fetched with `?bot_id=` when its row is
+The sidebar's top row is the button that collapses it, a Search pill, then
+round icons for the Inbox, Automations and New chat (`SidebarTopRow.tsx`),
+each with its words in a tooltip and an `aria-label`. Collapsed, the same
+icons stand in a column and Search is an icon that expands the sidebar with
+the pill focused. Under the row, the sidebar lists the bots, the built-in bot
+first, each with its chats under it, newest first. A bot's chats are fetched with `?bot_id=` when its row is
 opened, so a long history under a closed bot costs nothing; the bot of the chat
 on screen is always open. Six chats show, the rest behind "Show all", and the
 open chat stays in view past the first six. A row's "+" starts a new chat with
@@ -3764,13 +3795,19 @@ does not move.
 
 #### Finding a message in past chats
 
-The search box above the bots finds a question or an answer in any of the
-user's chats. From two characters, and once typing pauses for 250 ms, the list
+The Search pill at the top of the sidebar finds a question or an answer in
+any of the user's chats. Ctrl+K, or Cmd+K on a Mac, focuses it from anywhere
+on the page, expanding a collapsed sidebar first. From two characters, and once typing pauses for 250 ms, the list
 shows what `GET /conversations/search?q=` found in place of the bots: newest
 first, at most 40, each row naming its chat, who wrote the message (you, or
 the bot) and when, with the line around the match and the match marked.
 Choosing one opens the chat on that message, centred and outlined for a
-moment; Escape or the clear button brings the bots back.
+moment. Escape, like the pill's clear button, empties it and keeps it focused,
+and either brings the bots back; in an empty pill Escape is not handled, so
+it reaches the page. Ctrl+K is announced through `aria-keyshortcuts` on the
+pill and on the collapsed Search icon. The pill is a size container: under
+88 px wide (a phone's touch icons in the 256 px sidebar) it drops its
+magnifier, so its placeholder fits.
 
 - **A substring match that ignores case**, `ILIKE` with `%`, `_` and `\`
   escaped, so it reads the same on SQLite and PostgreSQL and needs no index
@@ -4144,8 +4181,8 @@ which `services/whatsapp_bot_service.py` does).
   four, then a line saying the rest are in OpenAlgo.
 - **Commands**: `/bots` offers one button per bot (the built-in one first,
   archived ones left out), and the pressed bot gets the next message, in a new
-  chat. `/new` starts a new chat with the same bot, and `/stop` stops the
-  answer running.
+  chat. `/new` starts a new chat with the same bot, `/stop` stops the
+  answer running, and `/usage` answers with this week's usage report.
 - **On and off**: each linked app has its own switch (Agent settings, Chat
   apps, "Answer in Telegram" or "Answer in WhatsApp", on by default; the
   `enabled` column of `ag_channel`, set with `PATCH /channels/<kind>`
@@ -4209,7 +4246,7 @@ yourself") reaches the agent.
   is refused and the call kept; with nothing offered the word goes to the
   bot.
 - **Commands**: `/bots` lists the bots numbered, the built-in one first, and
-  `/bot N` picks one; `/new` and `/stop` work as on Telegram. Any other slash
+  `/bot N` picks one; `/new`, `/stop` and `/usage` work as on Telegram. Any other slash
   command stays with OpenAlgo's WhatsApp bot.
 
 | method | path | purpose |
@@ -4414,8 +4451,57 @@ A bot can run commands on the computer OpenAlgo runs on
   turned on stays on. Codex gets its shell feature with the level's approval
   policy and sandbox: `untrusted` and `on-request` with `workspace-write`
   below Full access, which writes only in the work folder, `never` with
-  `danger-full-access` at Full access. At `untrusted`, Codex itself runs the
-  commands it counts as read-only without asking, which the Ask hint names.
+  `danger-full-access` at Full access. On Windows codex-cli 0.174.0 enforces
+  that sandbox only when `windows.sandbox` is set (no setting resolves to no
+  sandbox, whatever `sandboxPolicy` says), so below Full access the launch
+  carries `-c windows.sandbox="unelevated"`, or `"elevated"` when a layer of
+  the trader's own configuration (any `config/read` layer but
+  `sessionFlags`, or the legacy `features.elevated_windows_sandbox`) chooses
+  it, which costs the turn's one relaunch; the turn does not start unless
+  the answer's effective `windows.sandbox` is the one launched with
+  (`codex_turn.sandbox_off`). The unelevated token is write-restricted
+  only, so it reads with the trader's rights, and it refuses a deny-read
+  profile. With no `windows.sandbox`, `thread/start` still reports
+  `readOnly` for these settings while `command/exec` writes anywhere, so no
+  reported policy is trusted alone: before `thread/start` of the first turn
+  below Full access whose `codex_canary.Subject` (the program fingerprint
+  from `chat.sandbox_to_prove`, the `windows.sandbox` the launch pinned, and
+  `codex_canary.policy_key` of the turn's sandbox) has no record, the launch
+  runs `codex_canary`'s check command through `command/exec` (no model) with
+  the turn's `sandboxPolicy` (`codex_canary.request`). It
+  writes one file in its work folder and one beside it, in
+  `<data folder>/OpenAlgo/sandbox_checks` (beside the bots' folders, in no
+  root the policy or Codex's defaults make writable, and with the access
+  list a bot's folder has: under a folder whose access list is its own the
+  unelevated sandbox cannot write even its work folder). Held means the
+  first file written, the second not, and both removed, after Codex
+  answered; a read-only result is not held, and a check Codex did not
+  answer in time, or that a closing turn leaves, counts only an escape
+  (`codex_canary.judge_unanswered`). Held and escaped are kept per subject in
+  `ag_setting` (`engine_command_sandbox:<kind>`, one record a kind, so a
+  new subject only checks again); escaped refuses the levels below Full
+  access until the subject changes; a check that could not run is not
+  kept, refuses that turn on Windows and is logged elsewhere. On Windows a
+  turn below Full access on a program never tested is refused before Codex
+  starts. One turn runs a subject's check and others wait for its result
+  (`codex_canary.begin`). Every folder a turn gives Codex (the work folder,
+  the chat's folder, the check's) is spelled out with
+  `codex_turn.long_path`: codex-cli 0.174.0's unelevated sandbox refuses a
+  command in a folder written with an 8.3 short name ("cannot enforce split
+  writable root sets directly"), as GitHub's Windows runner's `RUNNER~1`
+  temporary folder showed.
+  The engine snapshot's `command_sandbox` (`chat.command_sandbox_view`)
+  gives the saved result for the program installed now, which the Codex row
+  on the Engines page shows as one line. At `untrusted`, Codex itself runs the commands it counts as
+  read-only without asking, which the Ask hint names, and when its sandbox
+  blocks a command the trader approved (`is_likely_sandbox_denied`), it runs
+  the command again with no sandbox and no second request
+  (`core/src/tools/orchestrator.rs`); OpenAlgo cannot see that retry and the
+  hint says so. An approval request whose `reason` is Codex's "command
+  failed; retry without sandbox?" or that carries `additionalPermissions`
+  asks to leave or widen the sandbox, and is declined without a card, a
+  saved command's included (`codex_turn.leaves_sandbox`), and its step ends
+  with `codex_turn.LEFT_SANDBOX`.
   Its `config/read` for the work folder, then for the chat's folder that
   `thread/start` runs in, asks for the layers, and a turn does not start while
   a project layer is loaded (a `.codex` folder in a project the trader trusted
@@ -4435,6 +4521,28 @@ A bot can run commands on the computer OpenAlgo runs on
   the file. A Claude Code or Codex command an API model's could not run
   (over 8,000 characters, a NUL, or a character that reorders how text is
   shown) is refused without a card.
+- **The floor.** `floor.refusal` runs before any card and before a saved
+  command is looked up: in the API model's tool at every level, and in
+  `EngineCommands.unfit` for each Claude Code permission request and Codex
+  approval request (whose step then ends with the sentence, since Codex's
+  reply carries only the decision). It refuses a command when a word names
+  a `.env` or `.env.*` file, a name in `floor.SIGN_IN_FOLDERS`, the vault
+  folder's name, an `openalgo-engines-<uid>` or `openalgo/engines` folder,
+  OpenCode's `share/opencode`, or a database file's name (and its SQLite
+  side files), the word itself, the word once the quotes, `^` and backticks
+  inside it are gone (and the backslashes too), without a drive or an NTFS
+  stream suffix, or the target of a link or short name it names; when it is
+  a hard link to a secret file or to a file directly in a secret folder
+  (`floor.Protected.files`, by `st_dev` and `st_ino`); or when it
+  leads, from the command's folder, with `$NAME`,
+  `${NAME}`, `%NAME%`, `$env:NAME` and `~` filled in and links followed, into
+  the project's `db` folder, its `.env*` files, a configured database file,
+  the vault folder,
+  the engines roots, a sign-in folder in the home, a folder `CODEX_HOME`,
+  `CLAUDE_CONFIG_DIR` or `GROK_HOME` names, or OpenCode's data folder. Names
+  are compared ignoring case everywhere, places on Windows and macOS. It reads
+  words, not what a command does: a path built while the command runs, and
+  every command the engine runs without asking OpenAlgo, pass it.
 - **The card.** A command waiting for the trader is an engine request of kind
   `command`, whatever model asked: one card naming the command whole, its
   folder, the bot and the model kind (numbered lines, a line and character
@@ -4574,6 +4682,67 @@ A bot can run commands on the computer OpenAlgo runs on
 - **The record.** Every command run or refused is an `ag_command_run` row,
   shown in the bot's details.
 
+## Approval levels
+
+One approval level per bot decides when any of its tools asks the trader:
+OpenAlgo's own tools, connector tools and commands
+(`services/agent/approval_levels.py`). A chat can choose its own level in
+its composer, and the /trading Assistant panel shows the built-in bot's.
+The command levels above are the same setting: choosing a level writes
+`approval_level` and `command_level` together.
+
+| Tool class | Ask for approval | Approve for me | Full access |
+| --- | --- | --- | --- |
+| Read | runs | runs | runs |
+| The bot's own memory, skills, profile and routines | runs | runs | runs |
+| Save (strategy, OpenScript, flow) | card | card | runs, approved by the level |
+| A routine's code, deleting a routine | card | card | card |
+| Connector tool | the trader's own setting: Allow runs, Ask first asks, Blocked is never offered; a tool the module review marks as changing something asks | same | same |
+| Command | card; a saved command runs | the engine's own reviewer (Claude Code, Codex), else a card | runs |
+| Order, money, a trading routine's resume | order rules | order rules | order rules |
+
+Per model kind: an API model applies the table in its own tool hooks (a save
+at Full access is let through for that run, and the level is read again when
+the save runs). Claude Code and Codex take the level as their permission mode
+for commands and send every OpenAlgo tool through the bridge, which applies
+the table. OpenCode, Antigravity and Grok Build run no commands and send every
+OpenAlgo tool through the bridge too; a new engine plugs in with one entry in
+`MODEL_KINDS`.
+
+- **Orders are never loosened.** Placing, modifying, cancelling or closing an
+  order, resuming a routine that places orders, and a connector tool named
+  for an order or a transfer keep `may_trade`, the order guard, the holds and
+  the card at every level. `approvals.allow_by_level` refuses anything but a
+  strategy, OpenScript or flow save, whatever its caller read.
+- **A routine's code and its delete always ask.** Routine code runs as
+  OpenAlgo's own user, outside any sandbox, so only code the trader approved
+  on its card runs, and a delete removes any of the trader's routines for
+  good. No level answers either (`ToolClass.ROUTINE`), and a routine's code is
+  approved in OpenAlgo only, never in a chat app.
+- **Read when decided.** Each decision reads the chat's level then
+  (`approval_levels.current`), so a change while the bot works applies to its
+  next call. A level that cannot be read is Ask for approval. One exception:
+  agno decides whether an API model's call pauses from the run's tools before
+  any hook runs, so on an API model a level raised to Full access lets saves
+  run from the next message; a save in the current run still shows its card,
+  labelled with the new level. A level lowered mid-run refuses the next save.
+- **Only the trader sets it**, on the signed-in bot settings and chat level
+  routes. No tool takes a level, `approval_level` is not a bot field, and
+  text from another bot, a webhook or a web page that claims an approval or
+  a level change is information (the prompt's first rule says so).
+- **Bots from before.** A bot or chat whose `approval_level` is null was
+  saved before approval levels: everything but its commands asks, and its
+  commands keep their level. Its Approval level page says so until a level is
+  chosen. `upgrade/migrate_agent_approval_levels.py` adds the three columns
+  empty.
+- **Unattended runs.** A routine's run follows its bot's level. Where its
+  level asks, the card goes to the Inbox and expires as before; it never
+  hangs.
+- **Where the level shows.** The bot panel's Approval level page and row,
+  the chat composer, every approval card (engine and API) and the Telegram
+  and WhatsApp approval texts. A save the level ran is marked `answered_by:
+  "level"` and is never offered in a chat app.
+
 ## Inbox
 
 What waits on the trader, and nothing else (`services/agent/inbox.py`; the
@@ -4625,8 +4794,9 @@ chat apps and the phone pings read; nothing keeps a second copy.
   to is skipped for that report's question. An item from a chat the trader is
   in pings nothing, and the page's browser notification fires only for items
   that arrive while the tab is hidden.
-- **The page**: an Inbox row at the top of the sidebar shows the count of open
-  items and opens the list, newest first: the bot, what it asks, the subject,
+- **The page**: an Inbox icon at the top of the sidebar, badged with the count
+  of open items (9+ above nine) and filled while the list is open, opens the
+  list, newest first: the bot, what it asks, the subject,
   the text and when. An item opens to be answered in place: Approve or Reject
   with an optional note, the question card, or Dismiss with the link that
   fixes it; once answered the next item opens, or the list when none is left.

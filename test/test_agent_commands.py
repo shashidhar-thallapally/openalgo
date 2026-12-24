@@ -87,7 +87,11 @@ class TestTheLevels:
         assert agent_db.COMMAND_LEVELS == levels.LEVELS == ("ask", "auto", "full")
 
     def test_an_api_model_asks_at_every_level_but_full_access(self) -> None:
-        assert [levels.api_asks(level) for level in levels.LEVELS] == [True, True, False]
+        from services.agent import approval_levels as al
+
+        verdicts = [al.decide(level, al.ToolClass.COMMAND, levels.API) for level in levels.LEVELS]
+
+        assert verdicts == [al.Verdict.ASK, al.Verdict.ASK, al.Verdict.RUN]
 
     @pytest.mark.parametrize("level", ["ask", "auto"])
     def test_a_codex_command_below_full_access_writes_in_its_folder_and_not_in_temp(
@@ -141,7 +145,7 @@ class TestTheSetting:
     def test_turning_commands_on_starts_at_ask_in_the_bot_s_own_folder(self) -> None:
         bot_id = new_bot()
         agent_db.db_session.query(agent_db.AgBot).filter_by(id=bot_id).update(
-            {agent_db.AgBot.command_level: "full"}
+            {agent_db.AgBot.command_level: "full", agent_db.AgBot.approval_level: None}
         )
         agent_db.db_session.commit()
 
@@ -151,7 +155,7 @@ class TestTheSetting:
         assert shown["folder"] == str(settings.WORKSPACES / f"bot-{bot_id}")
         assert "broker session" in shown["warning"] and ".env" in shown["warning"]
 
-    def test_full_access_is_a_second_choice_and_turning_on_again_starts_at_ask(self) -> None:
+    def test_turning_commands_off_and_on_keeps_the_bot_s_approval_level(self) -> None:
         bot_id = new_bot()
         settings.update(bot_id, USER, {"on": True})
 
@@ -159,7 +163,8 @@ class TestTheSetting:
         settings.update(bot_id, USER, {"on": False})
         again = settings.update(bot_id, USER, {"on": True})
 
-        assert (full["level"], again["level"]) == ("full", "ask")
+        assert (full["level"], again["level"]) == ("full", "full")
+        assert again["approval_level"] == "full"
 
     def test_the_built_in_bot_keeps_its_setting_on_its_own_row_with_its_history(self) -> None:
         settings.update(None, USER, {"on": True, "level": "full"})
@@ -246,7 +251,7 @@ class TestTheSetting:
         history = agent_db.bot_changes(USER, bot_id) or []
         assert {row["summary"] for row in history} >= {
             "Commands: off to on",
-            "Command approval: Ask for approval to Full access",
+            "Approval level: Ask for approval to Full access",
         }
 
     def test_another_trader_s_bot_is_not_found(self) -> None:
@@ -516,6 +521,13 @@ class TestTheWarning:
 
         assert "127.0.0.1" in shown["warning"]
         assert "without the order approval card" in shown["warning"]
+        for words in ("sign-ins of your AI engines", "Antigravity and OpenCode", "Grok's"):
+            assert words in shown["warning"]
+        assert shown["warning"].endswith(
+            "Turn this on only for a bot you trust with this computer."
+        )
+        (ask,) = [level for level in shown["levels"] if level["level"] == "ask"]
+        assert "run it again outside its sandbox without asking you again" in ask["hint"]
         (full,) = [level for level in shown["levels"] if level["level"] == "full"]
         assert "without the order approval card" in full["hint"]
         risk = settings.CONTAINER_FULL_RISK if container else settings.FULL_RISK
@@ -542,6 +554,42 @@ class TestTheWarning:
         if box.state == sandbox.REFUSING:
             assert (settings.REFUSING[box.reason or ""] in notes) is not container
             assert (settings.CONTAINER_BWRAP_REFUSED in notes) is container
+        if box.state == sandbox.ON:
+            assert "sign-ins in your home folder are not hidden" in settings.HIDDEN
+
+    @pytest.mark.parametrize("windows", [True, False])
+    def test_only_windows_says_codex_runs_commands_in_its_windows_sandbox(
+        self, box: sandbox.Status, windows: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "IS_WINDOWS", windows)
+
+        notes = settings.view(None, USER)["notes"]
+
+        assert (settings.CODEX_WINDOWS_SANDBOX in notes) is windows
+
+    @pytest.mark.parametrize("windows", [True, False])
+    def test_every_computer_says_what_the_floor_refuses_and_what_it_cannot_see(
+        self, box: sandbox.Status, windows: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "IS_WINDOWS", windows)
+
+        notes = settings.view(None, USER)["notes"]
+
+        assert settings.FLOOR in notes and settings.CODEX_SANDBOX_CHECKED in notes
+        for words in (
+            "a .env file",
+            "its key vault",
+            "sign-in folder",
+            "words only",
+            "read-only commands at Ask for approval",
+            "own reviewer approves",
+            "every Claude Code and Codex command at Full access",
+        ):
+            assert words in settings.FLOOR
+
+    def test_each_level_below_full_access_names_codex_s_way_out_of_its_sandbox(self) -> None:
+        assert "again outside its sandbox without asking you" in settings.LEVEL_HINTS["ask"]
+        assert "outside Codex's sandbox, Codex's own reviewer" in settings.LEVEL_HINTS["auto"]
 
     def test_in_a_container_full_access_says_in_one_sentence_what_a_command_can_do(
         self,
@@ -916,9 +964,12 @@ class TestTheRoutes:
 
         assert mine.get_json()["data"] == {
             "conversation_id": conversation,
+            "level": "ask",
+            "label": "Ask for approval",
             "command_level": "ask",
             "bot_on": True,
             "bot_level": "full",
+            "bot_label": "Full access",
             "full_access_confirmation": None,
         }
         assert theirs.status_code == 404

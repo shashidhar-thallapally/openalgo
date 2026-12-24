@@ -422,6 +422,39 @@ class Media(Frame):
 
 
 @dataclass(frozen=True, slots=True)
+class McpApp(Frame):
+    """A connector tool's own view, shown in the chat in place of the call's step.
+
+    Sent right after the :class:`ToolEnd` of the connector call whose tool
+    names a view (MCP Apps), only on a turn whose chat can show one. The page
+    itself is not in the frame: it is kept for the chat and read from
+    ``/agent/api/apps/<conversation id>/<page>`` (``blueprints/agent_apps.py``).
+
+    Attributes:
+        tool_id: The call that showed it. Set by :func:`for_call`.
+        server: The connector's key.
+        server_title: The connector's name, as the trader reads it.
+        tool: The connector tool the call ran.
+        tool_title: That tool's display title, else its name.
+        page: The kept page's digest (``services/agent/mcp_app_store.py``).
+        call: The digest of the arguments the tool ran with and its answer
+            as an MCP ``CallToolResult``, cut to fit
+            (``services/agent/mcp/apps.py``) and kept beside the page; read from
+            ``/agent/api/apps/<conversation id>/calls/<call>``.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "mcp_app"
+
+    tool_id: str = ""
+    server: str = ""
+    server_title: str = ""
+    tool: str = ""
+    tool_title: str = ""
+    page: str = ""
+    call: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ChartCommand(Frame):
     """Commands for the `/trading` terminal to apply.
 
@@ -448,6 +481,7 @@ class Confirm(Frame):
         run_id: The paused run, needed to resume it.
         session_id: The session the paused run belongs to.
         requirements: One entry per tool call awaiting a decision.
+        level: The chat's approval level in words when the run paused.
     """
 
     FRAME_TYPE: ClassVar[str] = "confirm"
@@ -455,6 +489,7 @@ class Confirm(Frame):
     run_id: str
     session_id: str
     requirements: list[dict[str, Any]] = field(default_factory=list)
+    level: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,8 +520,10 @@ class EngineRequest(Frame):
             paper, whatever the platform's mode.
         answered_by: ``routine`` when the run is a routine's that trades on its
             own and the routine allowed the order before this frame was sent,
-            so it waits on nobody and its resolved frame follows; None while it
-            waits for the trader.
+            ``level`` when the chat's Full access level allowed a strategy,
+            OpenScript or flow save, so it waits on nobody and its resolved
+            frame follows; None while it waits for the trader.
+        level: The chat's approval level in words when the request was made.
     """
 
     FRAME_TYPE: ClassVar[str] = "engine_request"
@@ -502,6 +539,7 @@ class EngineRequest(Frame):
     expires_at: float
     paper: bool = False
     answered_by: str | None = None
+    level: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,8 +550,9 @@ class EngineRequestResolved(Frame):
         run_id: The engine turn.
         request_id: The request answered.
         decision: ``allow`` or ``deny``.
-        source: ``user``, ``routine``, ``timeout``, ``disconnect`` or
-            ``turn_end``. Every source but ``user`` and ``routine`` is a deny.
+        source: ``user``, ``routine``, ``level``, ``timeout``, ``disconnect`` or
+            ``turn_end``. Every source but ``user``, ``routine`` and ``level`` is
+            a deny.
     """
 
     FRAME_TYPE: ClassVar[str] = "engine_request_resolved"
@@ -777,6 +816,7 @@ FRAME_CLASSES: Mapping[str, type[Frame]] = MappingProxyType(
         Ui.FRAME_TYPE: Ui,
         Viz.FRAME_TYPE: Viz,
         Media.FRAME_TYPE: Media,
+        McpApp.FRAME_TYPE: McpApp,
         ChartCommand.FRAME_TYPE: ChartCommand,
         Confirm.FRAME_TYPE: Confirm,
         EngineRequest.FRAME_TYPE: EngineRequest,
@@ -797,16 +837,41 @@ FRAME_TYPES: tuple[str, ...] = tuple(FRAME_CLASSES)
 
 
 def for_call(frames: Iterable[Frame], call_id: str) -> list[Frame]:
-    """``frames``, each :class:`Media` frame that names no call addressed to ``call_id``.
+    """``frames``, each :class:`Media` or :class:`McpApp` frame that names no call addressed to ``call_id``.
 
     Args:
         frames: What a call left on the run's sink, taken right after its end.
         call_id: That call's id, as its :class:`ToolEnd` carries it.
     """
     return [
-        replace(frame, tool_id=call_id) if isinstance(frame, Media) and not frame.tool_id else frame
+        replace(frame, tool_id=call_id)
+        if isinstance(frame, (Media, McpApp)) and not frame.tool_id
+        else frame
         for frame in frames
     ]
+
+
+#: What separates the prose before a tool call from the prose after it.
+PARAGRAPH_BREAK = "\n\n"
+
+
+def prose_after_step(before: str, delta: str) -> str:
+    """The first prose after a tool call, as the answer stores it.
+
+    A model often ends a sentence, calls a tool, and starts the next one with no
+    space between them. Where neither side has one, a paragraph break goes in,
+    so the answer never reads "guesses.I've drawn". The client draws the same.
+
+    Args:
+        before: The answer so far.
+        delta: The first characters after the call.
+
+    Returns:
+        ``delta``, after a paragraph break when the two would run together.
+    """
+    if before and delta and not before[-1].isspace() and not delta[0].isspace():
+        return PARAGRAPH_BREAK + delta
+    return delta
 
 
 def sse(frame: Frame | Mapping[str, Any]) -> str:

@@ -26,10 +26,12 @@ from agent_engines_harness import (
     bound_marker_walk,
     confine,
     isolate,
+    its_default_row,
     launcher,
     sample_env_names,
     scratch_agent_db,
     set_knobs,
+    settle_engine_checks,
     signed_in,
     wait_until,
 )
@@ -43,6 +45,7 @@ from services.agent import settings as agent_settings
 from services.agent.engines import bridge_host, claude_stream, confinement, discovery, procs
 from services.agent.engines import chat as engine_chat
 from services.agent.engines import run as engine_run
+from services.agent.engines.acp import sessions as engine_sessions
 from services.agent.engines.run import BUSY, breach_sentence
 from utils import stream_registry
 
@@ -59,6 +62,9 @@ SECRET_NAMES = frozenset(
     {name for name in ENV_NAMES if re.search(r"KEY|SECRET|PEPPER|TOKEN|PASSWORD", name)}
 )
 CHAT_ONLY = "Engines answer in the Agent chat and the trading panel, for now."
+PICK_AN_ENGINE = (
+    "Turn an engine on for chats on the Engines page, then pick it in a chat's model menu."
+)
 
 
 @pytest.fixture
@@ -90,6 +96,7 @@ def engines(monkeypatch, tmp_path, store):
     engine_run.reset_state()
     engine_chat.reset_state()
     bridge_host.stop()
+    settle_engine_checks()
     discovery.reset_state()
     stream_registry._reset_for_tests()
 
@@ -162,9 +169,9 @@ def add_model(client, model=None) -> dict:
 
 @pytest.fixture
 def ready(client) -> dict:
-    """Claude Code tested, on for chats, and added as a model with its default."""
+    """Claude Code tested and on for chats, which adds its default model's row."""
     switch_on(client)
-    return add_model(client)
+    return its_default_row()
 
 
 def send(client, model_id, message="What moved NIFTY today?", **fields):
@@ -304,6 +311,9 @@ def test_a_chat_uses_the_engines_own_web_and_never_openalgos(client, engines, re
     assert bridge_tools(dump) and not bridge_tools(dump) & OPENALGO_WEB_TOOLS
     assert dump["proxy_env"]["HTTPS_PROXY"].startswith("http://127.0.0.1:")
     assert prompts.ENGINE_WEB_LINE in dump["system_prompt"]
+    sources = dump["system_prompt"].split("WHERE TO LOOK FOR COMPANY FIGURES", 1)[1]
+    assert sources.index("https://www.screener.in/company/") < sources.index("BSE's quote page")
+    assert "News, blogs, LinkedIn and Wikipedia never give a figure" in sources
 
 
 def test_a_chat_with_the_web_off_has_no_web_at_all(client, engines, ready):
@@ -317,6 +327,7 @@ def test_a_chat_with_the_web_off_has_no_web_at_all(client, engines, ready):
     assert not bridge_tools(dump) & OPENALGO_WEB_TOOLS
     assert "HTTPS_PROXY" not in dump["proxy_env"]
     assert prompts.ENGINE_WEB_LINE not in dump["system_prompt"]
+    assert "WHERE TO LOOK FOR COMPANY FIGURES" not in dump["system_prompt"]
 
 
 def test_a_second_turn_resumes_the_session_the_first_reported(client, engines, ready):
@@ -763,6 +774,38 @@ def test_deleting_a_conversation_removes_its_engine_session(client, engines, rea
     assert agent_db.db_session.query(agent_db.AgEngineSession).count() == 0
 
 
+@pytest.fixture
+def tidied(monkeypatch) -> list[tuple[str | None, int]]:
+    calls: list[tuple[str | None, int]] = []
+    monkeypatch.setattr(
+        engine_sessions, "tidy", lambda kind, conversation: calls.append((kind, conversation))
+    )
+    return calls
+
+
+def test_a_deleted_conversation_has_its_engines_sessions_swept(client, engines, ready, tidied):
+    _status, _response, text = send(client, ready["id"])
+    conversation_id = parse(text)[0]["conversation_id"]
+
+    status, _body = ask(client, "delete", f"{API}/conversations/{conversation_id}")
+
+    assert status == 200
+    assert tidied == [("claude_code", conversation_id)]
+
+
+def test_an_edit_that_drops_the_engine_session_has_it_swept(client, engines, ready, tidied):
+    _status, _response, text = send(client, ready["id"])
+    conversation_id = parse(text)[0]["conversation_id"]
+    (question,) = [m for m in agent_db.list_messages(conversation_id) if m["role"] == "user"]
+
+    path = f"{API}/conversations/{conversation_id}/messages/{question['id']}"
+    status, _body = ask(client, "delete", path)
+
+    assert status == 200
+    assert tidied == [("claude_code", conversation_id)]
+    assert agent_engines_db.conversation_engine(conversation_id).session_id is None
+
+
 # ---------------------------------------------------------------------------
 # Refusals before the stream opens
 # ---------------------------------------------------------------------------
@@ -950,7 +993,7 @@ def test_switching_claude_code_on_and_off(client):
     body = switch_on(client)
 
     assert body["data"]["kind"] == "claude_code" and body["data"]["enabled"] is True
-    assert body["message"].startswith("Claude Code is on for chats.")
+    assert body["message"] == "Claude Code is on for chats."
     assert saved_engine()["enabled"] is True
 
     status, body = ask(client, "put", f"{ENGINES}/claude_code", {"enabled": False})
@@ -1028,7 +1071,8 @@ def test_inside_docker_an_engine_is_switched_on_and_answers_as_anywhere(
     monkeypatch.setattr(discovery, "in_docker", lambda: True)
     refresh()
 
-    model = (switch_on(client), add_model(client))[1]
+    switch_on(client)
+    model = its_default_row()
     status, _response, text = send(client, model["id"])
 
     assert status == 200, text
@@ -1071,14 +1115,14 @@ def test_adding_needs_the_engine_on(client):
     status, body = ask(client, "post", f"{ENGINES}/claude_code/models", {"model": None})
 
     assert status == 400
-    assert body["message"] == "Turn Claude Code on for chats first, then add it as a model."
+    assert body["message"] == "Turn Claude Code on for chats on the Engines page first."
     assert agent_db.list_models() == []
 
 
-def test_adding_its_default_and_a_listed_model(client):
+def test_switching_on_adds_its_default_and_a_listed_model_is_added(client):
     switch_on(client)
 
-    default = add_model(client)
+    default = its_default_row()
     status, listed = ask(
         client, "post", f"{ENGINES}/claude_code/models", {"model": "claude-haiku-4-5"}
     )
@@ -1096,7 +1140,7 @@ def test_adding_its_default_and_a_listed_model(client):
 
     _status, models = ask(client, "get", f"{API}/models")
     by_id = {row["id"]: row for row in models["data"]}
-    assert by_id[default["id"]] == default
+    assert {key: by_id[default["id"]][key] for key in default} == default
     assert by_id[listed["data"]["id"]] == listed["data"]
 
 
@@ -1124,6 +1168,26 @@ def test_adding_the_same_model_twice_is_a_conflict(client, ready):
     assert body["message"] == "Claude Code: its default model is already in the model list."
 
 
+def test_a_row_naming_no_engine_says_to_pick_the_engine_again_in_the_model_menu(store):
+    created, failure = agent_db.create_model(
+        {
+            "provider_kind": "engine",
+            "model_name": "retired/default",
+            "display_name": "Retired: its default model",
+            "enabled": True,
+        }
+    )
+    assert created is not None, failure
+    row = agent_db.get_model(created["id"])
+    assert row is not None
+
+    assert engine_chat.check_engine_model(row) == (
+        False,
+        "Retired: its default model does not name an engine OpenAlgo knows. Remove it from "
+        "the model list, then pick the engine again in a chat's model menu.",
+    )
+
+
 def test_the_model_routes_refuse_engine_rows(client, ready):
     status, body = ask(
         client,
@@ -1131,11 +1195,11 @@ def test_the_model_routes_refuse_engine_rows(client, ready):
         f"{API}/models",
         {"provider_kind": "engine", "model_name": "claude_code/default"},
     )
-    assert status == 400 and body["message"] == "Add an engine from Agent settings."
+    assert status == 400 and body["message"] == PICK_AN_ENGINE
 
     api = _api_model()
     status, body = ask(client, "patch", f"{API}/models/{api['id']}", {"provider_kind": "engine"})
-    assert status == 400 and body["message"] == "Add an engine from Agent settings."
+    assert status == 400 and body["message"] == PICK_AN_ENGINE
 
     for change in ({"base_url": "http://127.0.0.1:1"}, {"api_key": "sk-x"}, {"model_name": "x"}):
         status, body = ask(client, "patch", f"{API}/models/{ready['id']}", change)
@@ -1322,6 +1386,10 @@ def test_a_breach_that_cannot_be_saved_keeps_the_engine_off_until_it_is(
 # ---------------------------------------------------------------------------
 # Stop, then send at once
 # ---------------------------------------------------------------------------
+
+
+def test_a_message_right_after_stop_waits_out_the_stopped_turns_cleanup_child():
+    assert engine_chat.CLAIM_WAIT_S > engine_sessions.SETTLE_TIMEOUT_S
 
 
 def test_a_message_sent_right_after_stop_is_stored_after_the_stopped_answer(
@@ -1561,7 +1629,8 @@ def test_an_engine_only_install_stays_configured_before_its_program_is_checked(c
 
 def test_an_engine_on_without_a_passed_test_is_not_added_as_a_model(client):
     """As an engine switched on under the M3 preview is: on, with no safety test."""
-    switch_on(client)
+    confine()
+    assert agent_engines_db.set_enabled("claude_code", True) is agent_engines_db.SwitchSaved.SAVED
     assert agent_engines_db.mark_untested("claude_code")
 
     status, body = ask(client, "post", f"{ENGINES}/claude_code/models", {"model": None})
@@ -1772,6 +1841,31 @@ def test_deleting_a_chat_stops_its_running_reply(app, client, engines, ready):
     assert wait_until(lambda: open_streams() == 0, 15)
 
 
+def test_the_stopped_reply_of_a_deleted_chat_is_stored_in_no_later_chat(
+    app, client, engines, ready
+):
+    set_knobs(engines.home, "claude", turn="hang")
+    response, chunks, start = open_stream(app, ready["id"])
+    until_hanging(chunks)
+
+    status, _body = ask(client, "delete", f"{API}/conversations/{start['conversation_id']}")
+    response.close()
+    assert status == 200
+    assert wait_until(lambda: engine_run.running() == [], 15)
+    assert wait_until(lambda: open_streams() == 0, 15)
+
+    set_knobs(engines.home, "claude")
+    status, _response, text = send(client, ready["id"])
+    assert status == 200, text
+    later = parse(text)[0]["conversation_id"]
+    rows = agent_db.db_session.query(agent_db.AgMessage).order_by(agent_db.AgMessage.id).all()
+    assert [(row.conversation_id, row.role, row.content) for row in rows] == [
+        (later, "user", "What moved NIFTY today?"),
+        (later, "assistant", ANSWER),
+    ]
+    assert wait_until(lambda: engine_run.running() == [], 15)
+
+
 # ---------------------------------------------------------------------------
 # Questions waiting for a reply to end
 # ---------------------------------------------------------------------------
@@ -1913,24 +2007,36 @@ def test_claude_takes_a_question_in_mid_answer_and_the_answer_splits_there(
     assert wait_until(lambda: engine_run.running() == [], 15)
 
 
-def test_a_question_claude_never_reads_is_reported_and_the_reply_ends(
+def test_a_question_claude_never_reads_is_reported_and_sent_as_the_next_turn(
     app, client, engines, ready, monkeypatch
 ):
     monkeypatch.setattr(claude_stream, "STEERED_START_GRACE_S", 0.2)
     set_knobs(engines.home, "claude", turn="steer-dropped")
     response, chunks, start = open_stream(app, ready["id"])
+    conversation_id = start["conversation_id"]
     seen = read_until(chunks, "Looking at NIFTY")
 
-    assert steer(client, start["conversation_id"], "And BANKNIFTY?")["steered"] is True
+    assert steer(client, conversation_id, "And BANKNIFTY?")["steered"] is True
+    set_knobs(engines.home, "claude")
 
     frames = parse(seen) + drain(response, chunks)
     assert {"type": "notice", "level": "warning", "message": claude_stream.NOT_TAKEN_IN} in frames
     assert "steered" not in kinds(frames)
     assert frames[-1] == {"type": "done", "reason": "stop"}
+    assert wait_until(
+        lambda: (
+            last_exchange(conversation_id) == [("user", "And BANKNIFTY?"), ("assistant", ANSWER)]
+        ),
+        30,
+    )
+    assert waiting(client, conversation_id) == []
+    assert wait_until(lambda: engine_run.running() == [], 15)
+    assert wait_until(lambda: open_streams() == 0, 15)
 
 
 def test_a_question_steered_after_the_reply_ended_is_sent_as_the_next_turn(client, ready):
-    _status, _response, text = send(client, ready["id"])
+    status, _response, text = send(client, ready["id"])
+    assert status == 200, text
     conversation_id = parse(text)[0]["conversation_id"]
     agent_db.queue_message(conversation_id, USER, "Later")
     queued_id = agent_db.list_queued(conversation_id)[0]["id"]
@@ -1941,5 +2047,7 @@ def test_a_question_steered_after_the_reply_ended_is_sent_as_the_next_turn(clien
 
     assert status == 200 and body["steered"] is False
     assert body["started"] is True and body["data"] == []
-    assert wait_until(lambda: stored(conversation_id)[-1][0] == "assistant", 30)
-    assert [content for role, content in stored(conversation_id) if role == "user"][-1] == "Later"
+    assert wait_until(
+        lambda: last_exchange(conversation_id) == [("user", "Later"), ("assistant", ANSWER)], 30
+    )
+    assert wait_until(lambda: engine_run.running() == [], 15)

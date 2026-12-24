@@ -1,8 +1,10 @@
-"""A bot's command switch, level and working folder, and the grant one turn runs under.
+"""A bot's command switch, approval level and working folder, and the grant one turn runs under.
 
 Commands are off for every bot, the built-in bot included, until the trader
-turns them on; turning them on starts at Ask for approval, and Full access is a
-second choice of its own. A chat may run at its own level
+turns them on. They run at the bot's approval level
+(:mod:`services.agent.approval_levels`), the one level every tool asks at; a
+bot saved before approval levels starts at Ask for approval when they are
+turned on, as it did. A chat may run at its own level
 (``ag_conversation.command_level``), and follows its bot's when it has none;
 the bot's switch is the master, so a chat never runs commands for a bot that
 has them off. Only a surface that shows the approval card runs commands: never
@@ -31,6 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from database import agent_commands_db, agent_db
 from database.agent_commands_db import StoredCommands
+from services.agent import approval_levels
 from services.agent.commands import sandbox
 from services.agent.commands.levels import ASK, BUILTIN_REF, FULL, LEVELS, CommandGrant
 from services.agent.switches import Switch
@@ -72,10 +75,12 @@ LEVEL_HINTS: Mapping[str, str] = {
     "asking. Codex runs the commands it counts as read-only without asking: listing and "
     "reading files (ls, cat, head, tail, grep, rg, find, wc), git status, log, diff and show, "
     "and their PowerShell forms. Those can read any file OpenAlgo's user can, .env and the "
-    "database included.",
+    "database included. When Codex's sandbox blocks a command you approved, Codex may run it "
+    "again outside its sandbox without asking you again.",
     "auto": "Claude Code (2.1.345 or later) and Codex (0.174.0 or later) let their own reviewer "
-    "approve routine commands and ask you about the rest. An older engine, and an API model, "
-    "ask you as with Ask for approval.",
+    "approve routine commands and ask you about the rest. When the model asks to run a command "
+    "outside Codex's sandbox, Codex's own reviewer answers, not you. An older engine, and an "
+    "API model, ask you as with Ask for approval.",
     "full": "Runs every command without asking.",
 }
 #: SECURITY: the known open risk, shown on the switch and on Full access
@@ -84,16 +89,43 @@ UNBOXED_RISK = (
     "A command that is not boxed, at any level, can read OpenAlgo's keys and call OpenAlgo's "
     "own API on 127.0.0.1. That means it could place an order without the order approval card."
 )
+ENGINE_SIGN_INS = (
+    "It can also read the sign-ins of your AI engines on this computer: Codex's and Claude "
+    "Code's in your home folder, Grok's, and the ones OpenAlgo keeps for Antigravity and "
+    "OpenCode, so it could use those accounts until you sign out of them."
+)
 WARNING = (
     "A command runs on this computer as OpenAlgo's own user, and can read and change what that "
     "user can: the broker session, the keys in .env and OpenAlgo's database. "
     + UNBOXED_RISK
+    + " "
+    + ENGINE_SIGN_INS
     + " Turn this on only for a bot you trust with this computer."
 )
 FULL_RISK = "Full access runs every command without asking you. " + UNBOXED_RISK
 NOT_HIDDEN = (
     "Commands are not boxed on this computer: OpenAlgo cannot hide its own folder from them, so "
     "a command can read OpenAlgo's files, the .env keys and the database."
+)
+CODEX_WINDOWS_SANDBOX = (
+    "On Windows, Codex runs commands below Full access in its own Windows sandbox, which keeps "
+    "what a command writes in its work folder but not what it reads. A Codex that does not "
+    "turn that sandbox on runs no command."
+)
+CODEX_SANDBOX_CHECKED = (
+    "Before Codex's first command turn below Full access after each Codex update or change of "
+    "its Windows sandbox, OpenAlgo runs a check command in Codex's sandbox. If it writes outside "
+    "its folder, Codex runs commands only at Full access until either changes. On Windows, a "
+    "check that cannot run stops that turn, and the next turn checks again."
+)
+#: SECURITY: the known open risk of the floor, which reads a command's words only.
+FLOOR = (
+    "At every level, OpenAlgo refuses without asking a command that names a .env file, its "
+    "database, its key vault, the folders it keeps its AI engines in or an AI engine's sign-in "
+    "folder. It reads the command's words only: a command that builds such a path while it "
+    "runs still reaches it, and so do the commands an engine runs without asking OpenAlgo: "
+    "Codex's read-only commands at Ask for approval, those an engine's own reviewer approves "
+    "at Approve for me, and every Claude Code and Codex command at Full access."
 )
 ENGINES_NOT_BOXED = (
     "Claude Code and Codex run commands with their own shell, which OpenAlgo does not box on any "
@@ -106,7 +138,8 @@ INSTALL_BWRAP = (
 HIDDEN = (
     "An API model's commands are boxed: OpenAlgo's folder, its .env keys and its database are "
     "hidden from them, which OpenAlgo checked on this computer when it started. They can still "
-    "reach the network, including OpenAlgo's own port on 127.0.0.1, but without OpenAlgo's keys."
+    "reach the network, including OpenAlgo's own port on 127.0.0.1, but without OpenAlgo's keys. "
+    "Your AI engines' sign-ins in your home folder are not hidden from them."
 )
 REFUSING: Mapping[str, str] = {
     sandbox.SELF_CHECK_FAILED: (
@@ -191,7 +224,7 @@ class FullAccessUnconfirmed(Exception):
 
 CHANGE_FIELDS: Mapping[str, str] = {
     "commands_on": "Commands",
-    "command_level": "Command approval",
+    "command_level": "Approval level",
     "command_folder": "Command folder",
 }
 
@@ -330,8 +363,12 @@ def platform_notes() -> list[str]:
         notes.append(NOT_HIDDEN)
         if status.reason == sandbox.NO_BWRAP and not container:
             notes.append(INSTALL_BWRAP)
+    notes.append(ENGINES_NOT_BOXED)
+    if IS_WINDOWS:
+        notes.append(CODEX_WINDOWS_SANDBOX)
     notes += [
-        ENGINES_NOT_BOXED,
+        CODEX_SANDBOX_CHECKED,
+        FLOOR,
         ENGINE_CHILDREN,
         ENGINE_SETTINGS_PERSIST,
         ALWAYS_ALLOW_TRUSTS_FILES,
@@ -350,9 +387,13 @@ def view(bot_id: int | None, user_id: str) -> dict[str, Any]:
         BotNotFound: ``bot_id`` names no bot of ``user_id``.
     """
     stored = agent_commands_db.stored_commands(bot_id, user_id)
+    levels = approval_levels.resolve(stored.approval, stored.level)
     return {
         "on": stored.on,
         "level": stored.level,
+        "approval_level": levels.level,
+        "approval_label": levels.label,
+        "set_before_levels": stored.approval is None,
         "folder": folder_of(bot_id, stored),
         "own_folder": stored.folder is None,
         "default_folder": default_folder(bot_id),
@@ -361,9 +402,11 @@ def view(bot_id: int | None, user_id: str) -> dict[str, Any]:
                 "level": level,
                 "label": LEVEL_LABELS[level],
                 "hint": full_risk() if level == FULL else LEVEL_HINTS[level],
+                "approval_hint": approval_levels.HINTS[level],
             }
             for level in LEVELS
         ],
+        "orders_kept": approval_levels.ORDERS_KEPT,
         "warning": WARNING,
         "notes": platform_notes(),
         "sandbox": sandbox.status().state,
@@ -402,17 +445,17 @@ def _checked(body: Mapping[str, Any], stored: StoredCommands) -> StoredCommands:
     unknown = sorted(set(body) - {"on", "level", "folder", CONFIRMED_FIELD})
     if unknown:
         raise ValueError(f"Unknown command settings: {', '.join(unknown)}")
-    on, level, folder = stored.on, stored.level, stored.folder
+    on, level, folder, approval = stored.on, stored.level, stored.folder, stored.approval
     if "on" in body:
         if not isinstance(body["on"], bool):
             raise ValueError("on must be true or false")
         on = body["on"]
-        if on and not stored.on:
+        if on and not stored.on and stored.approval is None:
             level = ASK
     if "level" in body:
         if body["level"] not in LEVELS:
             raise ValueError(f"level must be one of {', '.join(LEVELS)}")
-        level = body["level"]
+        level = approval = body["level"]
     if "folder" in body:
         raw = body["folder"]
         if raw is not None and not isinstance(raw, str):
@@ -422,7 +465,7 @@ def _checked(body: Mapping[str, Any], stored: StoredCommands) -> StoredCommands:
             if refusal is not None:
                 raise ValueError(refusal)
         folder = raw
-    return StoredCommands(on=on, level=level, folder=folder)
+    return StoredCommands(on=on, level=level, folder=folder, approval=approval)
 
 
 def _changes(
@@ -433,7 +476,10 @@ def _changes(
             "on" if before.on else "off",
             "on" if after.on else "off",
         ),
-        "command_level": (LEVEL_LABELS[before.level], LEVEL_LABELS[after.level]),
+        "command_level": (
+            approval_levels.resolve(before.approval, before.level).label,
+            approval_levels.resolve(after.approval, after.level).label,
+        ),
         "command_folder": (folder_of(bot_id, before), folder_of(bot_id, after)),
     }
     changes = []
@@ -604,6 +650,7 @@ def granted(
     if trades_alone or not context.user_id or not _offers_commands(context.surface):
         return replace(context, commands=None)
     level: str | None = None
+    approval: str | None = None
     if context.conversation_id is not None and str(context.conversation_id).isdigit():
         try:
             found = agent_commands_db.chat_level(int(context.conversation_id), context.user_id)
@@ -612,11 +659,17 @@ def granted(
             return replace(context, commands=None)
         if found is None:
             return replace(context, commands=None)
-        level = found.level
+        level, approval = found.level, found.approval
     try:
         stored = agent_commands_db.stored_commands(bot_id, context.user_id)
     except agent_commands_db.BotNotFound:
         return replace(context, commands=None)
+    context = replace(
+        context,
+        approval_level=approval_levels.resolve(
+            stored.approval, stored.level, approval, level
+        ).level,
+    )
     if not stored.on:
         off = context.switches_off | {Switch.BOT_COMMANDS.value}
         return replace(context, commands=None, switches_off=off)

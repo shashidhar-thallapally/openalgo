@@ -792,10 +792,11 @@ function CombinedPremiumWorkspace({
     }
   }, [count, columns, scope])
 
+  const [navMenuOpen, setNavMenuOpen] = useState(false)
   const cols = columns === 'columns' ? count : count <= 2 ? count : count === 4 ? 2 : 3
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background">
-      {!chartView && <Navbar fluid />}
+      {!chartView && <Navbar menuOpen={navMenuOpen} onMenuOpenChange={setNavMenuOpen} />}
       <header className="flex min-h-9 min-w-0 shrink-0 items-center gap-1 border-b px-2 py-0.5">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [&>*]:shrink-0">
           <h1 className="text-sm font-semibold">Combined Premium</h1>

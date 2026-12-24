@@ -1,7 +1,8 @@
 """A Claude Code or Codex turn with commands on: its grant, its cards, its answers, its record.
 
 The turn's protocol hands each command its CLI asks permission for to
-:meth:`EngineCommands.ask`: a command the trader saved is allowed at once, any
+:meth:`EngineCommands.ask`, which reads the chat's approval level as it is now:
+at Full access, or for a command the trader saved, it is allowed at once; any
 other opens a :class:`RequestKind.COMMAND` card (:mod:`.asking`) whose frames
 the run sends with the bridge's (:meth:`take_frames`) and whose answer the
 protocol writes to the CLI on its next tick (:meth:`take_decided`). Every
@@ -20,7 +21,8 @@ from typing import Any
 
 from database import agent_commands_db
 from database.agent_commands_db import CommandRun
-from services.agent.commands import asking, rules
+from services.agent import approval_levels
+from services.agent.commands import asking, floor, rules
 from services.agent.commands.levels import ASK, AUTO, CLAUDE_CODE, CODEX, CommandGrant
 from services.agent.engines import approvals, discovery
 from services.agent.engines.approvals import Decision, Source
@@ -72,17 +74,22 @@ class EngineCommands:
         user_id: The trader.
         conversation_id: The chat, for the record.
         engine_kind: ``claude_code`` or ``codex``, which names a saved command's kind.
+        sandbox_fingerprint: The Codex program whose own sandbox the turn proves, or finds
+            proved, before its thread starts (:mod:`.codex_canary`); None for a turn that
+            checks none: Full access, commands off, or a program never tested off Windows.
     """
 
     grant: CommandGrant
     user_id: str
     conversation_id: int | str | None
     engine_kind: str
+    sandbox_fingerprint: str | None = None
     _run_id: str = ""
     _lock: Any = field(default_factory=real_threading.Lock, repr=False)
     _frames: list[Frame] = field(default_factory=list, repr=False)
     _decided: list[tuple[str, Decision]] = field(default_factory=list, repr=False)
     _approved: dict[str, str] = field(default_factory=dict, repr=False)
+    _levels: dict[str, str] = field(default_factory=dict, repr=False)
     _denied: set[str] = field(default_factory=set, repr=False)
     _running: dict[str, _Running] = field(default_factory=dict, repr=False)
 
@@ -101,7 +108,18 @@ class EngineCommands:
             key: The command's call or item id, which :meth:`finished` names.
             command: The command whole, as the CLI would run it.
         """
-        call = asking.CommandCall(command=command, engine=self.engine_kind, grant=self.grant)
+        level = approval_levels.current(
+            self.user_id, self.grant.bot_id, self.conversation_id
+        ).commands
+        grant = engine_grant(replace(self.grant, level=level), self.engine_kind)
+        with self._lock:
+            self._levels[key] = grant.level
+        call = asking.CommandCall(command=command, engine=self.engine_kind, grant=grant)
+        verdict = approval_levels.decide(level, approval_levels.ToolClass.COMMAND, self.engine_kind)
+        if verdict is approval_levels.Verdict.RUN:
+            with self._lock:
+                self._approved[key] = APPROVED_BY_LEVEL
+            return True
         if asking.saved(self.user_id, call):
             with self._lock:
                 self._approved[key] = APPROVED_BY_SAVED
@@ -131,7 +149,7 @@ class EngineCommands:
             else:
                 self._denied.add(key)
         if not decision.allow:
-            self._record(call.command, DENIED, DENIED)
+            self._record(call.command, DENIED, DENIED, level=call.grant.level)
 
     def take_frames(self) -> list[Frame]:
         """The card and resolution frames not yet sent. Never blocks."""
@@ -155,6 +173,7 @@ class EngineCommands:
         with self._lock:
             running = self._running.pop(call_id, None)
             approved_by = self._approved.pop(call_id, APPROVED_BY_LEVEL)
+            level = self._levels.pop(call_id, self.grant.level)
             denied = call_id in self._denied
             self._denied.discard(call_id)
         if running is None or denied:
@@ -163,14 +182,18 @@ class EngineCommands:
             running.command,
             approved_by,
             "ran" if ok else "failed",
+            level=level,
             exit_code=exit_code,
             duration_ms=int((time.monotonic() - running.started) * 1000),
         )
 
-    def unfit(self, key: str, command: str) -> str | None:
-        """Why the CLI may not run ``command`` at all, as an API model's command would be
-        refused, recorded as refused; None when it may be asked for."""
-        refusal = rules.command_refusal(command)
+    def unfit(self, key: str, command: str, folder: str | None = None) -> str | None:
+        """Why the CLI may not run ``command`` from ``folder`` (the grant's folder by
+        default) at all, as an API model's command would be refused, recorded as
+        refused; None when it may be asked for, a saved command included."""
+        refusal = rules.command_refusal(command) or floor.refusal(
+            command, folder or self.grant.folder
+        )
         if refusal is not None:
             self.refused(command, key)
         return refusal
@@ -194,6 +217,7 @@ class EngineCommands:
         approved_by: str,
         outcome: str,
         *,
+        level: str | None = None,
         exit_code: int | None = None,
         duration_ms: int | None = None,
     ) -> None:
@@ -207,7 +231,7 @@ class EngineCommands:
                 engine=self.engine_kind,
                 command=redact_secrets(command),
                 folder=self.grant.folder,
-                level=self.grant.level,
+                level=level or self.grant.level,
                 approved_by=approved_by,
                 outcome=outcome,
                 exit_code=exit_code,

@@ -2,20 +2,16 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 import { agentQueryKeys } from '@/api/agent'
 import {
-  addEngineModel,
   type EngineRetest,
   type EngineSnapshot,
   engineErrorMessage,
   engineQueryKeys,
   setEngineEnabled,
 } from '@/api/agentEngines'
-import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { CHAT_ENGINES, changedSinceTestSentence, laterUpdateSentence } from '@/lib/agent/engines'
 import { formatRelative } from '@/lib/agent/relativeTime'
-import { EngineModelSelect } from './EngineModelSelect'
-import { chosenModel, ITS_DEFAULT } from './engineModelChoice'
 import { type Outcome, OutcomeLine } from './EngineOutcome'
 import { EngineSafetyTest } from './EngineSafetyTest'
 import { storeSnapshot } from './engineListing'
@@ -54,7 +50,7 @@ function Standing({ engine, state }: { engine: EngineSnapshot; state: EngineRowS
             be turned on for chats.
           </p>
           {engine.confinement_reason ? (
-            <p className="text-sm text-destructive">{engine.confinement_reason}</p>
+            <p className="text-sm text-loss">{engine.confinement_reason}</p>
           ) : null}
         </div>
       )
@@ -108,6 +104,7 @@ function ChatSwitch({ engine, ready, onOutcome }: ChatSwitchProps) {
       storeSnapshot(queryClient, change.data)
       void queryClient.invalidateQueries({ queryKey: engineQueryKeys.list() })
       void queryClient.invalidateQueries({ queryKey: agentQueryKeys.status() })
+      void queryClient.invalidateQueries({ queryKey: agentQueryKeys.models() })
       const fallback = enabled ? `${title} is on for chats.` : `${title} is off for chats.`
       onOutcome({ tone: 'ok', text: change.message || fallback })
     },
@@ -138,51 +135,6 @@ function ChatSwitch({ engine, ready, onOutcome }: ChatSwitchProps) {
   )
 }
 
-function AddAsModel({ engine }: { engine: EngineSnapshot }) {
-  const queryClient = useQueryClient()
-  const selectId = useId()
-  const [choice, setChoice] = useState(ITS_DEFAULT)
-  const [outcome, setOutcome] = useState<Outcome | null>(null)
-
-  const add = useMutation({
-    mutationFn: (model: string | null) => addEngineModel(engine.kind, model),
-    onMutate: () => setOutcome(null),
-    onSuccess: (change) => {
-      void queryClient.invalidateQueries({ queryKey: agentQueryKeys.models() })
-      void queryClient.invalidateQueries({ queryKey: agentQueryKeys.status() })
-      setOutcome({
-        tone: 'ok',
-        text: change.message || `${change.data.display_name} is added. Pick it in the Agent chat.`,
-      })
-    },
-    onError: (cause) =>
-      setOutcome({
-        tone: 'error',
-        text: engineErrorMessage(cause, `OpenAlgo could not add ${engine.title} as a model.`),
-      }),
-  })
-
-  return (
-    <div className="space-y-2">
-      <Label htmlFor={selectId} className="text-xs">
-        Model to add
-      </Label>
-      <div className="flex flex-wrap items-center gap-2">
-        <EngineModelSelect engine={engine} id={selectId} value={choice} onValueChange={setChoice} />
-        <Button
-          type="button"
-          size="sm"
-          disabled={add.isPending}
-          onClick={() => add.mutate(chosenModel(choice))}
-        >
-          {add.isPending ? 'Adding' : 'Add as model'}
-        </Button>
-      </div>
-      <OutcomeLine outcome={outcome} />
-    </div>
-  )
-}
-
 export interface EngineChatsProps {
   engine: EngineSnapshot
   state: EngineRowState
@@ -191,9 +143,10 @@ export interface EngineChatsProps {
 /**
  * What a row offers for chats. An engine whose chats are in this release
  * gets the safety test while it can be tested, the chat switch once it
- * passed, and "Add as model" once it is on; any other engine gets the
- * routes' later-update sentence in their place. An engine already on keeps
- * its switch, whatever its state, so it can be turned off.
+ * passed, and once it is on, where its models are: the chat's model menu
+ * lists them; any other engine gets the routes' later-update sentence in
+ * their place. An engine already on keeps its switch, whatever its state, so
+ * it can be turned off.
  */
 export function EngineChats({ engine, state }: EngineChatsProps) {
   return CHAT_ENGINES.has(engine.kind) ? (
@@ -238,20 +191,42 @@ function ServedEngineChats({ engine, state }: EngineChatsProps) {
         />
       ) : null}
       {engine.retesting ? null : <LastRetest retest={engine.last_retest} />}
+      <CommandSandboxLine engine={engine} />
       {offersSwitch ? (
         <ChatSwitch engine={engine} ready={ready} onOutcome={setSwitchOutcome} />
       ) : null}
       {onNote ? <p className="text-xs text-muted-foreground">{onNote}</p> : null}
       <OutcomeLine outcome={switchOutcome} />
-      {ready && engine.enabled ? <AddAsModel engine={engine} /> : null}
+      {ready && engine.enabled ? (
+        <p className="text-xs text-muted-foreground">
+          {engine.title}'s models are in a chat's model menu: choose AI, then {engine.title}.
+        </p>
+      ) : null}
       {testable ? <EngineNotes engine={engine} /> : null}
     </div>
   )
 }
 
+function CommandSandboxLine({ engine }: { engine: EngineSnapshot }) {
+  const found = engine.command_sandbox
+  if (!found) return null
+  return <OutcomeLine outcome={{ tone: found.held ? 'ok' : 'error', text: found.message }} />
+}
+
+function namesWithOr(names: string[]): string {
+  if (names.length < 2) return names.join('')
+  return `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}`
+}
+
 function EngineNotes({ engine }: { engine: EngineSnapshot }) {
   return (
     <>
+      {engine.tripped_by.length > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          If {engine.title}'s model calls {namesWithOr(engine.tripped_by)}, OpenAlgo switches it off
+          until you run the Test again.
+        </p>
+      ) : null}
       {engine.loads_personal_instructions ? (
         <p className="text-xs text-muted-foreground">
           {engine.title} also reads your personal instructions file from its own folder on the
