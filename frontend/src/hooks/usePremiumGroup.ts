@@ -169,6 +169,14 @@ export function usePremiumGroup(
     if (alive.current && strikeCount >= 30) setChain(result)
     return result
   }
+  function atmStrike(data: OptionChainResponse): number {
+    if (!Number.isFinite(data.atm_strike) || data.atm_strike <= 0)
+      throw new Error('ATM quote unavailable')
+    return forwardAtmStrike(data.atm_strike, data.chain)
+  }
+  /** The straddle for one chart of a group laid out evenly on both sides of ATM. */
+  const spreadPair = (date: string, atm: number, offset: number, size: number, gap: number) =>
+    makePremiumPair(index, date, atm + (offset - Math.floor(size / 2)) * gap)
   const slots = () =>
     Array.from({ length: count }, (_, slot) => [slot, handles.current.get(slot)!] as const)
   async function restore() {
@@ -206,10 +214,20 @@ export function usePremiumGroup(
         'Previous expiry ended. Loaded the next available listed expiry; strikes preserved.'
       )
     // A chain failure must not prevent restoring otherwise valid saved contracts.
+    let listed: OptionChainResponse
     try {
-      await readChain(date)
+      listed = await readChain(date)
     } catch (e) {
       if (!targets.length) throw e
+      return
+    }
+    // A workspace with no contracts at all opens around ATM; one the trader has filled is theirs.
+    const empty = targets.length ? [] : slots().filter(([, h]) => !h.pinned())
+    if (empty.length && alive.current) {
+      const atm = atmStrike(listed)
+      await transact(
+        empty.map(([slot], offset) => [slot, spreadPair(date, atm, offset, empty.length, spacing)])
+      )
     }
   }
   // biome-ignore lint/correctness/useExhaustiveDependencies: A changed layout needs newly mounted slots restored.
@@ -234,25 +252,18 @@ export function usePremiumGroup(
     })
   const centre = () =>
     run(async () => {
-      const read = await readChain(expiry, ATM_STRIKES)
-      if (!Number.isFinite(read.atm_strike) || read.atm_strike <= 0)
-        throw new Error('ATM quote unavailable')
-      const data = { ...read, atm_strike: forwardAtmStrike(read.atm_strike, read.chain) }
+      const atm = atmStrike(await readChain(expiry, ATM_STRIKES))
       const movable = slots().filter(([, h]) => !h.pinned())
       const pairs = movable.flatMap(([, h]) => (h.pair() ? [h.pair()!] : []))
       const centreStrike = pairs.length
         ? contractParts(pairs[Math.floor(pairs.length / 2)].ce).strike
-        : data.atm_strike
+        : atm
       await transact(
         movable.map(([slot, h], offset) => [
           slot,
           h.pair()
-            ? shiftPremiumPair(h.pair()!, data.atm_strike - centreStrike)
-            : makePremiumPair(
-                index,
-                expiry,
-                data.atm_strike + (offset - Math.floor(movable.length / 2)) * spacing
-              ),
+            ? shiftPremiumPair(h.pair()!, atm - centreStrike)
+            : spreadPair(expiry, atm, offset, movable.length, spacing),
         ])
       )
     })
@@ -261,19 +272,12 @@ export function usePremiumGroup(
     setSpacing(next)
     if (!expiry || !handles.current.size) return Promise.resolve()
     return run(async () => {
-      const read = await readChain(expiry, ATM_STRIKES)
-      if (!Number.isFinite(read.atm_strike) || read.atm_strike <= 0)
-        throw new Error('ATM quote unavailable')
-      const data = { ...read, atm_strike: forwardAtmStrike(read.atm_strike, read.chain) }
+      const atm = atmStrike(await readChain(expiry, ATM_STRIKES))
       const movable = slots().filter(([, h]) => !h.pinned())
       await transact(
         movable.map(([slot], offset) => [
           slot,
-          makePremiumPair(
-            index,
-            expiry,
-            data.atm_strike + (offset - Math.floor(movable.length / 2)) * next
-          ),
+          spreadPair(expiry, atm, offset, movable.length, next),
         ])
       )
     })

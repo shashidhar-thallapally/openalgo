@@ -83,7 +83,7 @@ vi.mock('@/components/trading/SymbolSearchDialog', () => ({
 
 beforeEach(() => {
   localStorage.clear()
-  localStorage.setItem('oa-premium-tester-testbroker-count', '3')
+  localStorage.setItem('oa-premium-tester-shared-count', '3')
   harness.load.mockClear()
   harness.intervals.mockClear()
   harness.wrongExpiry = false
@@ -105,6 +105,14 @@ const mount = () =>
       <CombinedPremium />
     </MemoryRouter>
   )
+/** Waits for a workspace with no strikes to fill itself around ATM, then forgets those loads. */
+async function filled(charts = 3) {
+  await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(charts), { timeout: 5000 })
+  await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
+    timeout: 5000,
+  })
+  harness.load.mockClear()
+}
 
 describe('Combined Premium workspace', () => {
   it('selects the clicked panel and applies the top timeframe to every pane', async () => {
@@ -121,8 +129,23 @@ describe('Combined Premium workspace', () => {
     expect(new Set(harness.intervals.mock.calls.map(([id]) => id)).size).toBe(3)
     expect(harness.intervals.mock.calls.every(([, iv]) => iv === '3m')).toBe(true)
   })
+  it('opens the charts saved on another broker', async () => {
+    localStorage.setItem(
+      'oa-premium-tester-otherbroker-NIFTY-0-pair',
+      JSON.stringify({
+        ce: { symbol: 'NIFTY10DEC9925400CE', exchange: 'NFO' },
+        pe: { symbol: 'NIFTY10DEC9925400PE', exchange: 'NFO' },
+      })
+    )
+    mount()
+    await waitFor(() =>
+      expect(harness.load).toHaveBeenCalledWith(
+        expect.objectContaining({ symbol: expect.stringContaining('NIFTY10DEC9925400CE') })
+      )
+    )
+  })
   it('restores distinct saved Nifty and Sensex pairs when switching workspaces', async () => {
-    const base = 'oa-premium-tester-testbroker'
+    const base = 'oa-premium-tester-shared'
     localStorage.setItem(
       `${base}-NIFTY-0-pair`,
       JSON.stringify({
@@ -174,8 +197,11 @@ describe('Combined Premium workspace', () => {
     expect(screen.getByLabelText('Chart layout')).toHaveValue('columns')
   })
   it('loads and restores a fixed pair without changing the other panes', async () => {
+    // A pinned empty chart is left for the trader, so its strike selector stays open.
+    localStorage.setItem('oa-premium-tester-shared-NIFTY-0-pinned', '1')
     const view = mount()
     await screen.findAllByTestId('premium-chart')
+    await filled(2)
     await waitFor(() =>
       expect(screen.getAllByRole('button', { name: 'Select CE' })[0]).toBeEnabled()
     )
@@ -191,7 +217,7 @@ describe('Combined Premium workspace', () => {
       expression: true,
     })
     await waitFor(() =>
-      expect(localStorage.getItem('oa-premium-tester-testbroker-NIFTY-0-pair')).toContain('25800CE')
+      expect(localStorage.getItem('oa-premium-tester-shared-NIFTY-0-pair')).toContain('25800CE')
     )
     expect(screen.queryByRole('button', { name: 'NIFTY23NOV2625800CE' })).not.toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'Strikes' })[0]).toHaveAttribute(
@@ -203,12 +229,16 @@ describe('Combined Premium workspace', () => {
     expect(harness.load).toHaveBeenCalledTimes(1)
     view.unmount()
     mount()
-    await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(2))
+    // The chosen pair and the two charts filled around ATM all come back.
+    await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(4))
   })
   it('rejects mismatched expiries before sending anything to the chart', async () => {
+    // A pinned empty chart is left for the trader, so its strike selector stays open.
+    localStorage.setItem('oa-premium-tester-shared-NIFTY-0-pinned', '1')
     harness.wrongExpiry = true
     mount()
     await screen.findAllByTestId('premium-chart')
+    await filled(2)
     await waitFor(() =>
       expect(screen.getAllByRole('button', { name: 'Select CE' })[0]).toBeEnabled()
     )
@@ -237,6 +267,7 @@ describe('Combined Premium workspace', () => {
     })
     mount()
     await screen.findAllByTestId('premium-chart')
+    await filled()
     fireEvent.click(screen.getByRole('button', { name: 'Full screen' }))
     expect(await screen.findByRole('button', { name: 'Exit full screen' })).toBeInTheDocument()
     expect(request).toHaveBeenCalledOnce()
@@ -269,6 +300,7 @@ describe('Combined Premium workspace', () => {
     })
     mount()
     await screen.findAllByTestId('premium-chart')
+    await filled()
     const buttons = screen.getAllByRole('button', { name: 'Full screen chart' })
     expect(buttons).toHaveLength(3)
     expect(buttons[1]).toHaveClass('shrink-0')
@@ -294,22 +326,15 @@ describe('Combined Premium strike spacing', () => {
     expect(Array.from(spacing.options).map((o) => o.value)).toEqual(['50', '100', '200', '500'])
     fireEvent.change(spacing, { target: { value: '200' } })
     await waitFor(() =>
-      expect(localStorage.getItem('oa-premium-tester-testbroker-NIFTY-spacing')).toBe('200')
+      expect(localStorage.getItem('oa-premium-tester-shared-NIFTY-spacing')).toBe('200')
     )
   })
   it('re-lays the charts around ATM when the spacing is changed', async () => {
     mount()
     await screen.findAllByTestId('premium-chart')
-    await waitFor(
-      () => expect(screen.getByRole('button', { name: 'Centre on ATM' })).toBeEnabled(),
-      { timeout: 5000 }
-    )
-    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
-      timeout: 5000,
-    })
-    harness.load.mockClear()
+    await filled()
     fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '200' } })
-    await waitFor(() => expect(strikes()).toEqual(['25600', '25800', '26000']))
+    await waitFor(() => expect(strikes()).toEqual(['25600', '26000']))
     await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
       timeout: 5000,
     })
@@ -320,15 +345,9 @@ describe('Combined Premium strike spacing', () => {
   it('does not reload charts whose strikes are already the requested ones', async () => {
     mount()
     await screen.findAllByTestId('premium-chart')
-    await waitFor(
-      () => expect(screen.getByRole('button', { name: 'Centre on ATM' })).toBeEnabled(),
-      { timeout: 5000 }
-    )
-    await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
-      timeout: 5000,
-    })
+    await filled()
     fireEvent.change(screen.getByLabelText('Strike spacing'), { target: { value: '200' } })
-    await waitFor(() => expect(strikes()).toEqual(['25600', '25800', '26000']))
+    await waitFor(() => expect(strikes()).toEqual(['25600', '26000']))
     await waitFor(() => expect(screen.getByLabelText('Strike spacing')).toBeEnabled(), {
       timeout: 5000,
     })

@@ -1,5 +1,5 @@
 import { Maximize2, Minimize2 } from 'lucide-react'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { Navbar } from '@/components/layout/Navbar'
 import { ChartPane } from '@/components/trading/ChartPane'
@@ -16,6 +16,7 @@ import {
   contractParts,
   migratePremiumWorkspace,
   type PremiumIndex,
+  premiumWorkspaceBase,
   shiftPremiumPair,
 } from '@/lib/trading/premiumWorkspace'
 import type { TradingTerminal } from '@/lib/trading/terminal'
@@ -637,7 +638,15 @@ function PremiumPane({
 
 export default function CombinedPremium() {
   const user = useAuthStore((s) => s.user)
-  const base = `oa-premium-${encodeURIComponent(user?.username ?? '')}-${encodeURIComponent(user?.broker ?? '')}`
+  const username = user?.username ?? ''
+  const base = useMemo(() => {
+    try {
+      return premiumWorkspaceBase(localStorage, username)
+    } catch {
+      // Storage is unavailable, so this visit starts from an unsaved workspace.
+      return `oa-premium-${encodeURIComponent(username)}-shared`
+    }
+  }, [username])
   const [index, setIndex] = useState<PremiumIndex>(() => {
     try {
       const stored = localStorage.getItem(`${base}-index`)
@@ -666,7 +675,8 @@ export default function CombinedPremium() {
   }
   return (
     <CombinedPremiumWorkspace
-      key={`${base}-${index}`}
+      // A different broker reopens the charts, so each contract is looked up in its own list.
+      key={`${base}-${user?.broker ?? ''}-${index}`}
       scope={`${base}-${index}`}
       index={index}
       onIndexChange={changeIndex}

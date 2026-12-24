@@ -1,6 +1,8 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { optionChainApi } from '@/api/option-chain'
 import { contractParts, makePremiumPair, type PremiumPair } from '@/lib/trading/premiumWorkspace'
+import type { OptionChainResponse } from '@/types/option-chain'
 import { type PremiumPaneHandle, usePremiumGroup } from './usePremiumGroup'
 
 vi.mock('@/api/option-chain', () => ({
@@ -72,5 +74,52 @@ describe('group changes', () => {
     handles[3].supports = () => false
     await act(() => result.current.timeframe('1h'))
     handles.forEach((h) => expect(h.interval).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('opening a workspace', () => {
+  async function open(saved: Array<PremiumPair | null>, pinned: number[] = []) {
+    const pairs = [...saved]
+    const handles: PremiumPaneHandle[] = pairs.map((_pair, slot) => ({
+      pair: () => pairs[slot],
+      pinned: () => pinned.includes(slot),
+      validate: vi.fn(async () => {}),
+      apply: vi.fn(async (p: PremiumPair) => {
+        pairs[slot] = p
+        return true
+      }),
+      supports: () => true,
+      interval: vi.fn(() => true),
+      clear: vi.fn(),
+    }))
+    const hook = renderHook(() => usePremiumGroup('SENSEX', pairs.length, 'test'))
+    act(() => handles.forEach((h, i) => hook.result.current.register(i, h)))
+    await waitFor(() => expect(hook.result.current.expiry).toBe('10DEC99'))
+    await waitFor(() => expect(hook.result.current.busy).toBe(false))
+    return {
+      strikes: pairs.map((p) => p && contractParts(p.ce).strike),
+      message: hook.result.current.message,
+    }
+  }
+
+  it('fills an empty workspace around ATM instead of opening blank', async () => {
+    expect((await open([null, null, null])).strikes).toEqual([83100, 83200, 83300])
+  })
+  it('leaves a pinned empty chart alone', async () => {
+    expect((await open([null, null], [0])).strikes).toEqual([null, 83200])
+  })
+  it('leaves an empty chart empty when the trader has chosen others', async () => {
+    const chosen = makePremiumPair('SENSEX', '10DEC99', 82800)
+    expect((await open([chosen, null])).strikes).toEqual([82800, null])
+  })
+  it('says so and loads nothing when there is no ATM price', async () => {
+    vi.mocked(optionChainApi.getOptionChain).mockResolvedValueOnce({
+      status: 'success',
+      atm_strike: 0,
+      chain: [],
+    } as unknown as OptionChainResponse)
+    const { strikes, message } = await open([null, null])
+    expect(strikes).toEqual([null, null])
+    expect(message).toContain('ATM')
   })
 })

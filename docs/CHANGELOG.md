@@ -8,6 +8,16 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Combined Premium keeps your charts when you change broker
+
+- The strikes, layout, indicators, drawings and recordings on Combined Premium
+  were saved separately for each broker, so logging in to another one opened
+  blank charts asking for strikes. There is now one workspace for every broker.
+  The one you used most in this browser is kept as it is. Any other stays in
+  the browser's storage but is no longer opened.
+- A workspace with no strikes chosen now opens around the ATM strike on the
+  nearest expiry instead of blank. A pinned chart is left alone.
+
 ### Combined Premium charts work with slower brokers, and BSE contracts on AliceBlue
 
 - **AliceBlue: download the master contract again after updating.** AliceBlue's

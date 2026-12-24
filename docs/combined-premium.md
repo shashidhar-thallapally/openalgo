@@ -2,6 +2,11 @@
 
 ## Strike group controls
 
+The workspace belongs to the trader, not to the broker: contracts, layout,
+indicators, drawings and recordings are the same after logging in to another
+broker. Workspaces that older versions saved for each broker are kept, and the one
+used most in this browser becomes the shared one.
+
 The index selector keeps separate NIFTY and SENSEX contracts and layouts. Each
 panel's indicators, appearance and timeframe carry across index switches. Existing
 customized studies are adopted once when the other index still has no studies.
@@ -15,8 +20,8 @@ It does not exclude it from an explicit expiry or all-panel timeframe change.
 
 **Centre on ATM** fetches a fresh underlying reference. For an existing group it
 translates the strikes so the middle populated panel's call strike is at ATM,
-preserving offsets. Empty panels use the selected spacing around ATM. On a new
-index workspace, choose an expiry and press Centre on ATM to populate the grid.
+preserving offsets. Empty panels use the selected spacing around ATM. A workspace
+with no contracts at all is filled this way when it opens, on the nearest expiry.
 Individual **Strikes** controls retain manual CE/PE selection and add nearby listed
 strikes and previous/next shortcuts. Those shortcuts shift both legs together.
 
@@ -150,8 +155,8 @@ captures every exchange tick or matches InstaOptions exactly.
   mid-candle cannot erase earlier reconstructed wicks. Historical CE volume + PE volume supplies synthetic activity for
   volume-based studies; missing volume is not inferred from quote counts.
 - Each panel retains up to 2,000 observed bars for each of its eight most recently
-  updated pair/timeframe combinations. The account/broker/panel namespace isolates
-  archives. Writes are batched every 1.5 seconds and flushed on pagehide/unmount.
+  updated pair/timeframe combinations. The account/panel namespace isolates
+  archives; every broker shares them. Writes are batched every 1.5 seconds and flushed on pagehide/unmount.
   Browser crashes can lose the final batch; clearing site data removes recordings.
   This is browser recording, not an always-on server recorder or a backup.
 - No data is recorded while the workspace is closed. Opening mid-bar, packet loss,

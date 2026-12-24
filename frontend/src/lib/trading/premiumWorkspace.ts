@@ -61,6 +61,46 @@ export function choosePremiumExpiry(
   return available[0]
 }
 
+/**
+ * The storage base of a trader's one workspace, whichever broker is logged in.
+ *
+ * Contract names and exchange prices are the same on every broker. Workspaces used to be saved
+ * per broker, so the most used of those is kept and pointed at rather than copied: recordings can
+ * fill most of the browser's storage, and a second copy would not fit.
+ */
+export function premiumWorkspaceBase(storage: Storage, username: string): string {
+  const prefix = `oa-premium-${encodeURIComponent(username)}-`
+  const pointer = `${prefix}workspace`
+  const chosen = storage.getItem(pointer)
+  if (chosen?.startsWith(prefix)) return chosen
+  const keys = Array.from({ length: storage.length }, (_, n) => storage.key(n)!)
+  const saved = new Set<string>()
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue
+    const match = /^([^-]+)-(?:(?:NIFTY|SENSEX)-)?\d-pair$/.exec(key.slice(prefix.length))
+    if (match) saved.add(prefix + match[1])
+  }
+  const used = (base: string) =>
+    keys
+      .filter((key) => key.startsWith(`${base}-`) || key.startsWith(`oa-trading-${base}-`))
+      .reduce((total, key) => total + (storage.getItem(key)?.length ?? 0), 0)
+  let base = `${prefix}shared`
+  let most = 0
+  for (const candidate of saved) {
+    const size = used(candidate)
+    if (size > most) {
+      base = candidate
+      most = size
+    }
+  }
+  try {
+    storage.setItem(pointer, base)
+  } catch {
+    // Recordings can fill the storage; the same workspace is found again on the next open.
+  }
+  return base
+}
+
 /** Adopt legacy panels once, without deleting or rewriting their original preferences. */
 export function migratePremiumWorkspace(storage: Storage, base: string, index: PremiumIndex) {
   for (const suffix of ['count', 'layout', 'chart-view']) {

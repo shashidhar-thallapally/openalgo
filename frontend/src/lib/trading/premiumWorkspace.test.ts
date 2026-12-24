@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   adoptPremiumChartPreferences,
   carryPremiumChartPreferences,
@@ -8,6 +8,7 @@ import {
   forwardAtmStrike,
   makePremiumPair,
   migratePremiumWorkspace,
+  premiumWorkspaceBase,
   shiftPremiumPair,
 } from './premiumWorkspace'
 
@@ -103,5 +104,51 @@ describe('forwardAtmStrike', () => {
   })
   it('keeps the spot strike when its call or put has no price', () => {
     expect(forwardAtmStrike(25700, [{ strike: 25700, ce: { ltp: 0 }, pe: { ltp: 5 } }])).toBe(25700)
+  })
+})
+
+describe('premiumWorkspaceBase', () => {
+  beforeEach(() => localStorage.clear())
+  const pair = JSON.stringify(makePremiumPair('NIFTY', '29DEC26', 25400))
+
+  it('keeps using the workspace saved on another broker', () => {
+    localStorage.setItem('oa-premium-sam-fyers-NIFTY-0-pair', pair)
+    // The page writes these on every open, so a broker with only these has no workspace yet.
+    localStorage.setItem('oa-premium-sam-aliceblue-NIFTY-count', '3')
+    localStorage.setItem('oa-premium-sam-aliceblue-NIFTY-chart-view', '1')
+    expect(premiumWorkspaceBase(localStorage, 'sam')).toBe('oa-premium-sam-fyers')
+    expect(localStorage.getItem('oa-premium-sam-fyers-NIFTY-0-pair')).toBe(pair)
+  })
+  it('picks the most used workspace once and stays on it', () => {
+    localStorage.setItem('oa-premium-sam-aliceblue-NIFTY-0-pair', pair)
+    localStorage.setItem('oa-premium-sam-fyers-NIFTY-0-pair', pair)
+    localStorage.setItem('oa-trading-oa-premium-sam-fyers-NIFTY-0-indicators', '["vwap"]')
+    expect(premiumWorkspaceBase(localStorage, 'sam')).toBe('oa-premium-sam-fyers')
+    localStorage.setItem(
+      'oa-trading-oa-premium-sam-aliceblue-NIFTY-0-observed-bars',
+      'x'.repeat(500)
+    )
+    expect(premiumWorkspaceBase(localStorage, 'sam')).toBe('oa-premium-sam-fyers')
+  })
+  it('still opens the saved workspace when browser storage is full', () => {
+    localStorage.setItem('oa-premium-sam-fyers-NIFTY-0-pair', pair)
+    const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError')
+    })
+    try {
+      expect(premiumWorkspaceBase(localStorage, 'sam')).toBe('oa-premium-sam-fyers')
+    } finally {
+      full.mockRestore()
+    }
+  })
+  it('finds a workspace saved before each index had its own', () => {
+    localStorage.setItem('oa-premium-sam-kotak-0-pair', pair)
+    expect(premiumWorkspaceBase(localStorage, 'sam')).toBe('oa-premium-sam-kotak')
+  })
+  it('starts a workspace of its own, never one belonging to another trader', () => {
+    localStorage.setItem('oa-premium-sam-two-fyers-NIFTY-0-pair', pair)
+    const base = premiumWorkspaceBase(localStorage, 'sam')
+    expect(base).toBe('oa-premium-sam-shared')
+    expect(premiumWorkspaceBase(localStorage, 'sam')).toBe(base)
   })
 })
