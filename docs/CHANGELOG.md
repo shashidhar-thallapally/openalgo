@@ -8,6 +8,16 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Combined Premium charts use far fewer broker requests
+
+- Each Combined Premium chart re-read its candles every 30 seconds, at four
+  broker requests a time, so a few charts left open could use up a broker's
+  daily data limit (5,000 requests on Fyers Standard) before the market closed.
+  They now re-read when a candle closes, after a gap or a reconnect, and
+  otherwise every five minutes.
+- Live prices still arrive tick by tick. The volume of the candle still forming
+  now updates when that candle closes. Other charts are unchanged.
+
 ### 200-level market depth on Dhan
 
 - With Dhan's **Data APIs Pro** plan, a WebSocket depth subscription with

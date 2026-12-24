@@ -1,4 +1,4 @@
-import { DataLoadingController, OpenAlgoWsFeed } from 'openalgo-charts'
+import { type Bar, DataLoadingController, OpenAlgoWsFeed } from 'openalgo-charts'
 import type { WorkspacePane } from 'openalgo-charts/workspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type TerminalOptions, TradingTerminal } from './terminal'
@@ -25,7 +25,7 @@ function saved(): WorkspacePane {
   }
 }
 const terminals: TradingTerminal[] = []
-function create(initialWorkspacePane = saved()) {
+function create(initialWorkspacePane = saved(), extra: Partial<TerminalOptions> = {}) {
   const callbacks = {
     onReady: vi.fn(),
     onToast: vi.fn(),
@@ -42,6 +42,7 @@ function create(initialWorkspacePane = saved()) {
     getTheme: () => ({ mode: 'dark' as const, appMode: 'live' as const }),
     callbacks,
     initialWorkspacePane,
+    ...extra,
   }
   const terminal = new TradingTerminal(options as TerminalOptions)
   terminals.push(terminal)
@@ -86,6 +87,34 @@ afterEach(() => {
   for (const terminal of terminals.splice(0)) terminal.destroy()
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+/** History requests a quiet chart makes in the four minutes after it loads. */
+async function requestsWhileQuiet(extra: Partial<TerminalOptions>): Promise<number> {
+  vi.useFakeTimers()
+  const { terminal } = create(saved(), extra)
+  await terminal.init()
+  const { data, exprFeed } = terminal as unknown as {
+    data: DataLoadingController
+    exprFeed: { getBars: () => Promise<Bar[]> }
+  }
+  const getBars = vi
+    .spyOn(exprFeed, 'getBars')
+    .mockResolvedValue([{ time: 1_700_000_000, open: 1, high: 1, low: 1, close: 1 }])
+  await data.load({ symbol: 'BHEL', exchange: 'NSE', interval: '15m' })
+  expect(getBars).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(4 * 60_000)
+  return getBars.mock.calls.length - 1
+}
+
+describe('history polling', () => {
+  it('leaves the broker alone between bar closes on a combined premium chart', async () => {
+    expect(await requestsWhileQuiet({ combinedPremium: true })).toBe(0)
+  })
+
+  it('keeps the 30-second poll on an ordinary chart', async () => {
+    expect(await requestsWhileQuiet({})).toBeGreaterThanOrEqual(7)
+  })
 })
 
 describe('prepared terminal startup', () => {

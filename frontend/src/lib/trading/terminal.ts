@@ -1058,6 +1058,17 @@ export function buildOrderTicket(input: {
   }
 }
 const VISIBLE_BARS = 120
+/** How often a quiet chart re-reads its last few bars from history. */
+const HISTORY_POLL_MS = 30_000
+/**
+ * The same for a combined premium pane, where one refresh costs up to four
+ * broker requests (two legs, each at the chart's interval and at one minute).
+ * Three panes on the ordinary poll use up a 5,000-a-day data allowance (Fyers
+ * Standard) before the session ends. Live prices arrive over the socket and
+ * every bar close, gap and reconnect repairs history, so this is only the
+ * safety net for a stream that has gone quiet.
+ */
+const PREMIUM_HISTORY_POLL_MS = 5 * 60_000
 /** Empty bars kept between the newest candle and the price axis. */
 const RIGHT_PAD_BARS = 4
 
@@ -8227,10 +8238,11 @@ export class TradingTerminal {
     // tail request rather than the whole window, because a tradeable's only
     // subscription is Depth, which carries no traded quantity: history is the
     // sole source of the forming bar's volume, and a volume pane frozen for a
-    // whole bar reads as a dead feed.
+    // whole bar reads as a dead feed. A combined premium pane polls far less
+    // (PREMIUM_HISTORY_POLL_MS), so its volume moves when a bar closes.
     this.data = new DataLoadingController(this.exprFeed, {
       now: nowSec,
-      pollIntervalMs: 30_000,
+      pollIntervalMs: this.premiumMode ? PREMIUM_HISTORY_POLL_MS : HISTORY_POLL_MS,
       refreshOnBarClose: true,
       refreshOnGap: true,
       refreshWindowBars: 5,
