@@ -424,14 +424,19 @@ def process_aliceblue_bfo_csv(path):
     df.loc[df["Instrument Type"] == "SF", "Option Type"] = "XX"
     df.loc[df["Instrument Type"] == "IF", "Option Type"] = "XX"
 
-    # Apply the function to rows where 'Option Type' is 'XX'
-    df.loc[df["Option Type"] == "XX", "symbol"] = df["Formatted Ins Name"].str.replace(" ", "")
-
-    # Apply the function to rows where 'Option Type' is 'CE'
-    df.loc[df["Option Type"] == "CE", "symbol"] = df["Formatted Ins Name"].str.replace(" ", "")
-
-    # Apply the function to rows where 'Option Type' is 'PE'
-    df.loc[df["Option Type"] == "PE", "symbol"] = df["Formatted Ins Name"].str.replace(" ", "")
+    # The file spells contracts out ("SENSEX 31st DEC 64600 CE") and leaves the
+    # year off the near ones, so the symbol is built from the underlying, expiry
+    # and strike. The strike is read from that name because the Strike Price
+    # column cuts 112.5 down to 112 (both seen 2026-12-24), which would give two
+    # contracts one symbol and send an order to the wrong one. An option whose
+    # name holds no strike gets no symbol and is dropped below.
+    expiry = df["Expiry Date"].dt.strftime("%d%b%y").str.upper()
+    is_option = df["Option Type"].isin(["CE", "PE"])
+    named_strike = df["Formatted Ins Name"].str.extract(r" (\d+(?:\.\d+)?) (?:CE|PE)$")[0]
+    df.loc[is_option, "Strike Price"] = pd.to_numeric(named_strike)
+    strike = df["Strike Price"].map(lambda value: f"{value:.10g}", na_action="ignore")
+    df.loc[is_option, "symbol"] = df["Symbol"] + expiry + strike + df["Option Type"]
+    df.loc[df["Option Type"] == "XX", "symbol"] = df["Symbol"] + expiry + "FUT"
 
     # Create token_df with the relevant columns
     token_df = df[["symbol"]].copy()
