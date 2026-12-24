@@ -86,6 +86,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const terminal of terminals.splice(0)) terminal.destroy()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
 })
 
@@ -114,6 +115,50 @@ describe('history polling', () => {
 
   it('keeps the 30-second poll on an ordinary chart', async () => {
     expect(await requestsWhileQuiet({})).toBeGreaterThanOrEqual(7)
+  })
+})
+
+describe('a broker that serves candles slowly', () => {
+  it('still loads a combined premium chart after forty seconds', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-24T05:00:00Z'))
+    const open = Date.parse('2026-12-24T03:45:00Z') / 1000
+    const asked: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (!String(url).includes('/api/v1/history')) return Response.json({ status: 'success' })
+        const body = JSON.parse(String(init?.body))
+        asked.push(`${body.symbol} ${body.interval}`)
+        await new Promise((resolve) => setTimeout(resolve, 40_000))
+        const data = [0, 1, 2, 3].map((n) => ({
+          timestamp: open + n * 60,
+          open: 100,
+          high: 100,
+          low: 100,
+          close: 100,
+          volume: 1,
+        }))
+        return Response.json({ status: 'success', data })
+      })
+    )
+    // The chart takes fetch when it starts, so the slow broker is in place first.
+    const { terminal, api } = create(saved(), { combinedPremium: true })
+    api.mockResolvedValue({ data: { minutes: ['1m', '15m'] } })
+    await terminal.init()
+    const { data } = terminal as unknown as { data: DataLoadingController }
+    const ce = 'NIFTY29DEC2625400CE'
+    const pe = 'NIFTY29DEC2625400PE'
+    const load = data.load({
+      symbol: `'NFO:${ce}'+'NFO:${pe}'`,
+      exchange: '',
+      interval: '15m',
+      from: open,
+      to: open + 4500,
+    })
+    await vi.advanceTimersByTimeAsync(41_000)
+    expect((await load).map((bar) => [bar.time, bar.close])).toEqual([[open, 200]])
+    expect(asked).toEqual([`${ce} 1m`, `${pe} 1m`])
   })
 })
 

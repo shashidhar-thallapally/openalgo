@@ -135,10 +135,11 @@ captures every exchange tick or matches InstaOptions exactly.
   seconds are rejected. The status indicates waiting for legs. Disconnects clear
   quote state; REST snapshot polls do not fabricate tick candles.
 - Broker leg candles cannot reconstruct exact combined highs and lows. Intraday
-  intervals above one minute now combine aligned CE+PE one-minute opening and
-  closing samples before retaining their extrema in the requested candles. Saved
-  one-minute recordings contribute their observed wicks too. Requested broker bar
-  timestamps preserve session alignment. Missing leg timestamps are excluded;
+  intervals above one minute are built from aligned CE+PE one-minute opening and
+  closing samples alone, one request per leg, so any broker with one-minute
+  history can serve them. Saved
+  one-minute recordings contribute their observed wicks too. Candles are
+  aligned to the exchange session calendar, as the live candle is. Missing leg timestamps are excluded;
   failure to fetch either minute series fails the load rather than silently showing
   body-only coarse candles. One-minute and daily-or-longer historical candles still
   use paired opening/closing samples. **Unrecorded sub-minute wicks remain unknown**;

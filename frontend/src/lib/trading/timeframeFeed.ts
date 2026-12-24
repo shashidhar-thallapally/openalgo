@@ -175,10 +175,14 @@ export function createTradingTimeframes(source: DataFeed, options: TradingTimefr
         return false
       }
     },
+    /** The start of the bar holding `time`, or null when that is outside the session. */
+    bucketAt(request: BarsRequest, time: number): number | null {
+      return timeframeBucketAt(feed.resolve(request), time)?.time ?? null
+    },
     bucketStart(request: BarsRequest, time: number): number {
-      const bucket = timeframeBucketAt(feed.resolve(request), time)
-      if (!bucket) throw new Error('This tick is outside the exchange session')
-      return bucket.time
+      const start = this.bucketAt(request, time)
+      if (start === null) throw new Error('This tick is outside the exchange session')
+      return start
     },
     destroy: () => feed.destroy(),
   }

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   approximatePremium,
+  bucketFromOpen,
   PremiumArchive,
   PremiumQuotes,
+  premiumCandles,
   premiumExpression,
   retainPremiumWicks,
 } from './combinedPremium'
@@ -17,6 +19,27 @@ const bar = (time: number, price: number) => ({
 const ce = { symbol: 'NIFTY23NOV2625800CE', exchange: 'NFO' }
 const pe = { symbol: 'NIFTY23NOV2625800PE', exchange: 'NFO' }
 afterEach(() => vi.useRealTimers())
+
+describe('premium candles from one-minute samples', () => {
+  it('counts candles from the 09:15 open when no market calendar is available', () => {
+    const at = (clock: string) => Date.parse(`2026-12-24T${clock}:00+05:30`) / 1000
+    expect(bucketFromOpen(at('09:15'), 3600)).toBe(at('09:15'))
+    expect(bucketFromOpen(at('10:14'), 3600)).toBe(at('09:15'))
+    expect(bucketFromOpen(at('10:15'), 3600)).toBe(at('10:15'))
+  })
+
+  it('leaves out samples outside the session and lets a real failure through', () => {
+    const samples = [bar(0, 10), bar(60, 12), bar(120, 11)]
+    expect(premiumCandles(samples, (time) => (time < 60 ? null : 60))).toEqual([
+      { time: 60, open: 12, high: 12, low: 11, close: 11 },
+    ])
+    expect(() =>
+      premiumCandles(samples, () => {
+        throw new Error('No compatible source')
+      })
+    ).toThrow('No compatible source')
+  })
+})
 
 describe('fixed combined premium', () => {
   it('keeps sample wicks in their session-aligned bucket and excludes unmatched times', () => {

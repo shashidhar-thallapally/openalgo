@@ -67,6 +67,44 @@ export function approximatePremium(call: readonly Bar[], put: readonly Bar[]): B
   })
 }
 
+const IST_OFFSET_S = 19800
+const SESSION_OPEN_S = 9.25 * 3600
+
+/** The candle holding `time` counted from the 09:15 IST open, for a chart with no market calendar. */
+export function bucketFromOpen(time: number, intervalSec: number): number {
+  const midnight = Math.floor((time + IST_OFFSET_S) / 86400) * 86400 - IST_OFFSET_S
+  const open = midnight + SESSION_OPEN_S
+  return open + Math.floor((time - open) / intervalSec) * intervalSec
+}
+
+/**
+ * Candles of a longer interval from combined one-minute samples.
+ *
+ * `bucketOf` gives the start of the candle a sample belongs to, or null for a
+ * time outside the session, which belongs to none.
+ */
+export function premiumCandles(
+  samples: readonly Bar[],
+  bucketOf: (time: number) => number | null
+): Bar[] {
+  const candles: Bar[] = []
+  for (const sample of samples) {
+    const time = bucketOf(sample.time)
+    if (time === null) continue
+    const open = candles[candles.length - 1]
+    if (open?.time !== time) {
+      candles.push({ ...sample, time })
+      continue
+    }
+    open.high = Math.max(open.high, sample.high)
+    open.low = Math.min(open.low, sample.low)
+    open.close = sample.close
+    if (open.volume !== undefined && sample.volume !== undefined) open.volume += sample.volume
+    else delete open.volume
+  }
+  return candles
+}
+
 /** Keep intrabar combined samples when displaying a coarser broker interval.
  * Target timestamps retain the broker's session alignment, including special sessions.
  * Leg highs/lows are deliberately not added: they need not occur together.

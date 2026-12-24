@@ -100,6 +100,7 @@ import { csvOptions, type DataExportOptions } from './chartDataExport'
 import { chartMotionOptions } from './chartMotion'
 import { CHART_READY, type ChartStateView, chartLoadFailed, chartNoData } from './chartState'
 import {
+  bucketFromOpen,
   PremiumArchive,
   PremiumQuotes,
   premiumExpression,
@@ -1069,6 +1070,13 @@ const HISTORY_POLL_MS = 30_000
  * safety net for a stream that has gone quiet.
  */
 const PREMIUM_HISTORY_POLL_MS = 5 * 60_000
+/**
+ * How long a combined premium pane waits for its candles. Several panes ask for
+ * two legs each at once, and a broker may serve only one request a second
+ * (Kotak, measured 2026-09-21), so the last pane is answered well after the
+ * chart engine's 15 seconds.
+ */
+const PREMIUM_HISTORY_TIMEOUT_MS = 60_000
 /** Empty bars kept between the newest candle and the price axis. */
 const RIGHT_PAD_BARS = 4
 
@@ -8230,7 +8238,11 @@ export class TradingTerminal {
       this.timeframes.feed,
       () => this.exprLegExchange,
       this.premiumArchive,
-      localPremiumHistory
+      localPremiumHistory,
+      (request, time) =>
+        sessionCalendar(request)
+          ? this.timeframes!.bucketAt(request, time)
+          : bucketFromOpen(time, intervalSeconds(request.interval)!)
     )
     // Repair follows the stream: one small refresh a moment after each bar
     // closes, an immediate one when the stream skips a bucket, and each asks
@@ -8242,6 +8254,7 @@ export class TradingTerminal {
     // (PREMIUM_HISTORY_POLL_MS), so its volume moves when a bar closes.
     this.data = new DataLoadingController(this.exprFeed, {
       now: nowSec,
+      ...(this.premiumMode ? { timeoutMs: PREMIUM_HISTORY_TIMEOUT_MS } : {}),
       pollIntervalMs: this.premiumMode ? PREMIUM_HISTORY_POLL_MS : HISTORY_POLL_MS,
       refreshOnBarClose: true,
       refreshOnGap: true,

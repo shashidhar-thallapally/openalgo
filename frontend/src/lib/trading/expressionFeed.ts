@@ -1,6 +1,11 @@
 import type { Bar, BarsRequest, DataFeed } from 'openalgo-charts'
 import { evaluateExpression, isPlainSymbol, parseExpression } from 'openalgo-charts/transform'
-import { approximatePremium, type PremiumArchive, retainPremiumWicks } from './combinedPremium'
+import {
+  approximatePremium,
+  type PremiumArchive,
+  premiumCandles,
+  retainPremiumWicks,
+} from './combinedPremium'
 import { intervalSeconds } from './intervals'
 
 /**
@@ -74,13 +79,16 @@ export class ExpressionFeed implements DataFeed {
   private readonly defaultExchange: () => string
   private readonly premium?: PremiumArchive
   private readonly archiveHistory?: (req: BarsRequest) => Promise<Bar[] | null>
+  private readonly bucketAt?: (req: BarsRequest, time: number) => number | null
 
   constructor(inner: DataFeed, defaultExchange: () => string, premium?: PremiumArchive,
-    archiveHistory?: (req: BarsRequest) => Promise<Bar[] | null>) {
+    archiveHistory?: (req: BarsRequest) => Promise<Bar[] | null>,
+    bucketAt?: (req: BarsRequest, time: number) => number | null) {
     this.inner = inner
     this.defaultExchange = defaultExchange
     this.premium = premium
     this.archiveHistory = archiveHistory
+    this.bucketAt = bucketAt
   }
 
   async getBars(req: BarsRequest): Promise<Bar[]> {
@@ -97,11 +105,23 @@ export class ExpressionFeed implements DataFeed {
     // The pane's exchange. A folded request carries none of its own, by the
     // rule above, so this is the only source for a leg written without one.
     const fallback = this.defaultExchange()
+    // An intraday premium candle is built from one-minute legs alone. Asking for
+    // the chart's own interval as well doubled the requests, and a broker that
+    // serves one candle request a second (Kotak) could not fill three charts
+    // before they timed out.
+    const seconds = intervalSeconds(req.interval)
+    const bucketAt = this.bucketAt
+    const fromMinutes =
+      this.premium && bucketAt && seconds !== null && seconds > 60 && seconds < 86400
     // The first failure wins: a combination missing a leg is not a chart with
     // a gap, it is no chart at all.
     const loaded = await Promise.all(
       expr.symbols.map(async (leg) => {
-        const bars = await this.inner.getBars({ ...req, ...resolveLeg(leg, fallback) })
+        const bars = await this.inner.getBars({
+          ...req,
+          ...resolveLeg(leg, fallback),
+          ...(fromMinutes ? { interval: '1m' } : {}),
+        })
         if (!bars.length) throw new Error(`no bars for ${leg}`)
         return [leg, bars] as const
       })
@@ -113,8 +133,21 @@ export class ExpressionFeed implements DataFeed {
     if (this.premium) {
       if (expr.symbols.length !== 2) throw new Error('Combined premium needs exactly two legs')
       let history = approximatePremium(legs[expr.symbols[0]], legs[expr.symbols[1]])
-      const seconds = intervalSeconds(req.interval)
-      if (seconds !== null && seconds > 60 && history.length) {
+      if (fromMinutes) {
+        const market = { ...req, ...resolveLeg(expr.symbols[0], fallback) }
+        const bucketOf = (time: number) => bucketAt(market, time)
+        const samples = this.premium.merge(`${req.symbol}|1m`, history, req.from, req.to)
+        const sampled = new Map(premiumCandles(samples, bucketOf).map((bar) => [bar.time, bar]))
+        // The body comes from broker history; recorded ticks only widen the wicks.
+        // A candle that opens before the window was only partly read, so it is left out.
+        history = premiumCandles(history, bucketOf)
+          .filter((candle) => req.from === undefined || candle.time >= req.from)
+          .map((candle) => ({
+            ...candle,
+            high: Math.max(candle.high, sampled.get(candle.time)?.high ?? candle.high),
+            low: Math.min(candle.low, sampled.get(candle.time)?.low ?? candle.low),
+          }))
+      } else if (seconds !== null && seconds > 60 && history.length) {
         // Combine BEFORE aggregating. Folding only target O/C discards every
         // price excursion inside the target candle, producing body-only bars.
         const minutes = await Promise.all(

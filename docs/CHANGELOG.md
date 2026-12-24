@@ -8,6 +8,19 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Combined Premium charts work with slower brokers, and BSE contracts on AliceBlue
+
+- **AliceBlue: download the master contract again after updating.** AliceBlue's
+  BSE futures and options file writes contracts out in words, and every one was
+  stored under a wrong name (`SENSEX31stDEC64600CE`), so no SENSEX expiry,
+  chain, chart or order could find its contract. They are stored as
+  `SENSEX31DEC2664600CE` again, and half strikes such as 112.5 keep their own
+  contract. An option whose strike cannot be read is left out.
+- An intraday Combined Premium chart is now built from one-minute candles
+  alone, half the requests it made before, and waits up to a minute for them.
+  Kotak serves about one candle request a second, so several charts opened
+  together used to time out.
+
 ### Combined Premium charts use far fewer broker requests
 
 - Each Combined Premium chart re-read its candles every 30 seconds, at four

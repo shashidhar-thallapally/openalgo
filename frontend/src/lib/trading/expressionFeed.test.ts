@@ -48,6 +48,35 @@ describe('ExpressionFeed', () => {
     archive.flush()
   })
 
+  it('builds an intraday premium candle from one-minute legs alone', async () => {
+    const start = Date.parse('2026-11-20T03:45:00Z') / 1000
+    const prices: Record<string, number[]> = {
+      CE: [220, 280, 190, 225, 230, 240],
+      PE: [220, 223, 200, 220, 221, 222],
+    }
+    const getBars = vi.fn(async (req: BarsRequest) =>
+      prices[req.symbol].map((price, i) => ({ ...bar(start + i * 60, price), volume: 10 }))
+    )
+    const archive = new PremiumArchive(null, 'minutes')
+    const bucketAt = (_req: BarsRequest, time: number) =>
+      time >= start + 300 ? null : start + Math.floor((time - start) / 180) * 180
+    const feed = new ExpressionFeed({ getBars }, () => 'NFO', archive, undefined, bucketAt)
+    const req = { symbol: 'CE+PE', exchange: '', interval: '3m', from: start, to: start + 360 }
+    // The sixth minute is outside the session, so it belongs to no candle.
+    expect(await feed.getBars(req)).toEqual([
+      { time: start, open: 440, high: 503, low: 390, close: 390, volume: 60 },
+      { time: start + 180, open: 445, high: 451, low: 445, close: 451, volume: 40 },
+    ])
+    expect(getBars.mock.calls.map(([r]) => `${r.symbol} ${r.interval}`)).toEqual(['CE 1m', 'PE 1m'])
+    // A window opening inside a candle leaves that candle out: half of it was not read.
+    getBars.mockImplementation(async (r) =>
+      prices[r.symbol].slice(1).map((price, i) => ({ ...bar(start + (i + 1) * 60, price) }))
+    )
+    const tail = await feed.getBars({ ...req, from: start + 60 })
+    expect(tail.map((b) => b.time)).toEqual([start + 180])
+    archive.flush()
+  })
+
   it('keeps recorded premium extrema through refreshes and carries minute wicks to coarser bars', async () => {
     const { feed } = inner({
       'NFO:CE': [{ ...bar(60, 110), open: 100, high: 150, low: 70, volume: 20 }],
