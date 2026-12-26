@@ -8,6 +8,14 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Combined Premium charts load after a market holiday
+
+- Intraday Combined Premium charts opened blank when the last weekday was a
+  market holiday, such as the Saturday after Christmas, because they asked for
+  candles from a day the market was closed. They now start from the last day
+  the market traded, read from OpenAlgo's market calendar, special weekend
+  sessions included. If the calendar cannot be read they load the past week.
+
 ### Combined Premium keeps your charts when you change broker
 
 - The strikes, layout, indicators, drawings and recordings on Combined Premium

@@ -64,6 +64,7 @@ import {
   type SeriesApi,
   type SeriesStyle,
   type SeriesType,
+  type SessionCalendar,
   TextWatermark,
   tryResolveInterval,
   utcSecondsToZonedDateString,
@@ -1087,13 +1088,27 @@ const RIGHT_PAD_BARS = 4
  * does rather than inventing a second layout.
  */
 const IST_OFFSET_S = 19800
-/** Start (IST midnight) of the trading day before the one holding `to`, skipping weekends. */
-export function previousTradingDayStart(to: number): number {
-  const day = Math.floor((to + IST_OFFSET_S) / 86400)
-  let prev = day - 1
-  // 1970-01-01 was a Thursday, so (day + 4) % 7 is 0 on Sunday and 6 on Saturday.
-  while ((prev + 4) % 7 === 0 || (prev + 4) % 7 === 6) prev -= 1
-  return prev * 86400 - IST_OFFSET_S
+/** Days a combined premium chart reaches back; longer than any run of closed days. */
+const PREMIUM_LOOKBACK_DAYS = 7
+/**
+ * Start (IST midnight) of the last day before the one holding `to` that had a
+ * session. Holidays and weekend special sessions follow no weekday rule, so
+ * without a calendar this reaches back the whole week: a window holding only
+ * closed days has no candles, and the chart would not load.
+ */
+export function previousTradingDayStart(
+  to: number,
+  calendar: Pick<SessionCalendar, 'sessionFrom'> | null
+): number {
+  const today = Math.floor((to + IST_OFFSET_S) / 86400) * 86400 - IST_OFFSET_S
+  if (calendar) {
+    for (let back = 1; back <= PREMIUM_LOOKBACK_DAYS; back++) {
+      const start = today - back * 86400
+      const session = calendar.sessionFrom(start)
+      if (session && session.open < start + 86400) return start
+    }
+  }
+  return today - PREMIUM_LOOKBACK_DAYS * 86400
 }
 const LEGEND_X = 12
 const LEGEND_Y = 8
@@ -7124,6 +7139,19 @@ export class TradingTerminal {
     }
   }
 
+  /** Where an intraday premium chart's first load begins, by the option exchange's own calendar. */
+  private async premiumHistoryStart(to: number): Promise<number> {
+    const week: BarsRequest = {
+      symbol: '',
+      exchange: this.exprLegExchange,
+      interval: '1m',
+      from: to - PREMIUM_LOOKBACK_DAYS * 86400,
+      to,
+    }
+    await prepareSessionHours(this.apiKey, week)
+    return previousTradingDayStart(to, sessionCalendar(week))
+  }
+
   /** Monotonic id for the most recent loadSymbol; older loads abandon. */
   private loadTicket = 0
   /** The instrument last asked for, so the overlay's Try again repeats it. */
@@ -7168,8 +7196,9 @@ export class TradingTerminal {
     const intraday = /^\d+[smh]$/.test(this.interval)
     const from =
       this.premiumMode && intraday
-        ? previousTradingDayStart(to)
+        ? await this.premiumHistoryStart(to)
         : to - lookbackDays(this.interval) * 86400
+    if (this.destroyed || ticket !== this.loadTicket) return false
     const request = {
       symbol: source,
       exchange: '',

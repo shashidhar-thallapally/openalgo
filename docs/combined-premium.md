@@ -150,6 +150,9 @@ captures every exchange tick or matches InstaOptions exactly.
   use paired opening/closing samples. **Unrecorded sub-minute wicks remain unknown**;
   samples are approximate when leg trades are asynchronous. Summing separate leg
   highs/lows is not used because those extrema need not occur together.
+- An intraday chart first loads today and the last day the market traded, taken from
+  OpenAlgo's market calendar (the past week if the calendar cannot be read). Scrolling
+  left loads older candles.
 - Recorded combined opens/closes take precedence on refresh and reload. Highs/lows
   retain the union of recorded and historical sample extrema, so a recording begun
   mid-candle cannot erase earlier reconstructed wicks. Historical CE volume + PE volume supplies synthetic activity for

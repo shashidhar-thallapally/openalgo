@@ -1,6 +1,7 @@
 import { type Bar, DataLoadingController, OpenAlgoWsFeed } from 'openalgo-charts'
 import type { WorkspacePane } from 'openalgo-charts/workspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetSessionHours } from './sessionHours'
 import { type TerminalOptions, TradingTerminal } from './terminal'
 
 function saved(): WorkspacePane {
@@ -80,6 +81,7 @@ function create(initialWorkspacePane = saved(), extra: Partial<TerminalOptions> 
 }
 beforeEach(() => {
   localStorage.clear()
+  resetSessionHours()
   vi.spyOn(OpenAlgoWsFeed.prototype, 'connect').mockImplementation(() => {})
   vi.spyOn(OpenAlgoWsFeed.prototype, 'subscribeOrders').mockImplementation(() => {})
 })
@@ -159,6 +161,43 @@ describe('a broker that serves candles slowly', () => {
     await vi.advanceTimersByTimeAsync(41_000)
     expect((await load).map((bar) => [bar.time, bar.close])).toEqual([[open, 200]])
     expect(asked).toEqual([`${ce} 1m`, `${pe} 1m`])
+  })
+})
+
+describe('a combined premium chart opened after a market holiday', () => {
+  it('asks for candles from the last day the market traded', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-26T11:44:00+05:30'))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).includes('/admin/api/timings'))
+          return Response.json({
+            status: 'success',
+            data: [{ exchange: 'NFO', start_offset: 33_300_000, end_offset: 55_800_000 }],
+          })
+        const { year } = JSON.parse(String(init?.body ?? '{}'))
+        const christmas = {
+          date: '2026-12-25',
+          holiday_type: 'TRADING_HOLIDAY',
+          closed_exchanges: ['NFO'],
+          open_exchanges: [],
+        }
+        return Response.json({ status: 'success', data: year === 2026 ? [christmas] : [] })
+      })
+    )
+    const { terminal, load } = create(saved(), { combinedPremium: true })
+    await terminal.init()
+    load.mockRestore()
+    const { data } = terminal as unknown as { data: DataLoadingController }
+    const ask = vi.spyOn(data, 'load').mockResolvedValue([])
+    await terminal.loadSymbol({
+      symbol: "'NFO:NIFTY29DEC2625400CE'+'NFO:NIFTY29DEC2625400PE'",
+      exchange: '',
+      expression: true,
+    })
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask.mock.calls[0][0].from).toBe(Date.parse('2026-12-24T00:00:00+05:30') / 1000)
   })
 })
 
