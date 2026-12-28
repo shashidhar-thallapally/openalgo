@@ -8,6 +8,18 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Combined Premium shows max pain, and recovers by itself after a broker change
+
+- The strip above the charts shows the **Max Pain** strike beside Spot,
+  Synthetic Future, ATM Strike and Straddle Price. It is the Max Pain page's own
+  figure for the chosen expiry, read again every five minutes. Each read prices
+  the option chain, so it counts toward the broker's data limit. It shows `--`
+  when the broker sends no open interest or the read fails.
+- Logging in to another broker downloads that broker's symbols. A Combined
+  Premium page opened before the download finished stayed blank until it was
+  refreshed. It now loads its charts and live prices again as soon as the
+  symbols are ready, keeping your strikes, layout and drawings.
+
 ### Combined Premium charts load after a market holiday
 
 - Intraday Combined Premium charts opened blank when the last weekday was a

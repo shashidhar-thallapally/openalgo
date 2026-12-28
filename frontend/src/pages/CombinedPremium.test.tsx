@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useEffect } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,21 @@ const harness = vi.hoisted(() => ({
   load: vi.fn(async () => true),
   wrongExpiry: false,
   intervals: vi.fn(),
+}))
+const symbolList = vi.hoisted(() => ({ ready: () => {} }))
+vi.mock('@/hooks/useSymbolListReady', () => ({
+  useSymbolListReady: (onReady: () => void) => {
+    symbolList.ready = onReady
+  },
+}))
+const strip = vi.hoisted(() => ({ opened: vi.fn() }))
+vi.mock('@/components/trading/PremiumTicker', () => ({
+  PremiumTicker: () => {
+    useEffect(() => {
+      strip.opened()
+    }, [])
+    return null
+  },
 }))
 vi.mock('@/api/option-chain', () => ({
   optionChainApi: {
@@ -128,6 +143,14 @@ describe('Combined Premium workspace', () => {
     await waitFor(() => expect(harness.intervals).toHaveBeenCalledTimes(3))
     expect(new Set(harness.intervals.mock.calls.map(([id]) => id)).size).toBe(3)
     expect(harness.intervals.mock.calls.every(([, iv]) => iv === '3m')).toBe(true)
+  })
+  it('loads the charts and the live strip again when a new symbol list is ready', async () => {
+    mount()
+    await filled()
+    strip.opened.mockClear()
+    act(() => symbolList.ready())
+    await waitFor(() => expect(harness.load).toHaveBeenCalledTimes(3))
+    expect(strip.opened).toHaveBeenCalledTimes(1)
   })
   it('opens the charts saved on another broker', async () => {
     localStorage.setItem(

@@ -8,6 +8,7 @@ import { PremiumTicker } from '@/components/trading/PremiumTicker'
 import { SymbolSearchDialog } from '@/components/trading/SymbolSearchDialog'
 import { Button } from '@/components/ui/button'
 import { type PremiumPaneHandle, usePremiumGroup } from '@/hooks/usePremiumGroup'
+import { useSymbolListReady } from '@/hooks/useSymbolListReady'
 import { type PremiumLeg, premiumExpression, premiumLabel } from '@/lib/trading/combinedPremium'
 import { usesLocalPremium } from '@/lib/trading/localPremium'
 import {
@@ -768,6 +769,11 @@ function CombinedPremiumWorkspace({
     }
   })
   const group = usePremiumGroup(index, count, credentials?.apiKey, scope)
+  const [symbolLists, setSymbolLists] = useState(0)
+  useSymbolListReady(() => {
+    setSymbolLists((n) => n + 1)
+    group.reload()
+  })
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reconnect when the account or broker namespace changes.
   useEffect(() => {
     setCredentials(null)
@@ -989,7 +995,8 @@ function CombinedPremiumWorkspace({
       </header>
       {mode === 'live' && group.expiry && (
         <PremiumTicker
-          key={`${index}-${group.expiry}`}
+          // A new symbol list restarts the strip: its refused price requests are only sent once.
+          key={`${index}-${group.expiry}-${symbolLists}`}
           index={index}
           expiry={group.expiry}
           chain={group.chain}

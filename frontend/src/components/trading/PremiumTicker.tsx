@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { oiTrackerApi } from '@/api/oi-tracker'
 import { useLiveTicks } from '@/hooks/useLiveTicks'
 import { makePremiumPair, type PremiumIndex, premiumExchange } from '@/lib/trading/premiumWorkspace'
 import type { OptionChainResponse } from '@/types/option-chain'
@@ -13,6 +14,9 @@ const DISPLAY_MS = 250
 // A price older than this is no longer shown as live. Index and option ticks normally arrive every
 // second or two, so ten seconds of silence means the feed has stopped, not that the price is steady.
 const STALE_MS = 10_000
+// Max pain is the Max Pain page's own answer, asked for once and then rarely: open interest moves
+// slowly and the server does the work, so the browser does no calculation of its own.
+const MAX_PAIN_REFRESH_MS = 5 * 60_000
 const round2 = (n: number) => Math.round(n * 100) / 100
 
 interface Tick {
@@ -66,7 +70,8 @@ function Figure({
 }
 
 /**
- * Live Spot, Synthetic Future, ATM Strike and Straddle Price for the chosen index and expiry.
+ * Live Spot, Synthetic Future, ATM Strike and Straddle Price for the chosen index and expiry, with
+ * the Max Pain strike read every few minutes.
  * It owns its own subscription so a tick re-renders only this strip, not the chart workspace.
  */
 export function PremiumTicker({ index, expiry, chain }: Props) {
@@ -132,6 +137,34 @@ export function PremiumTicker({ index, expiry, chain }: Props) {
       }
     }
   }
+  const [maxPain, setMaxPain] = useState<number | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    setMaxPain(null)
+    const load = async () => {
+      try {
+        const reply = await oiTrackerApi.getMaxPain({
+          underlying: index,
+          exchange: optionExchange,
+          expiry_date: expiry,
+        })
+        // With no open interest every strike costs writers nothing, and the reply names the lowest
+        // strike listed. That is not a max pain.
+        const known =
+          reply.status === 'success' && reply.pain_data?.some((row) => row.total_pain > 0)
+        if (!cancelled) setMaxPain(known ? (reply.max_pain_strike ?? null) : null)
+      } catch {
+        // A failed read shows no value rather than a stale or zero one; the next refresh retries.
+        if (!cancelled) setMaxPain(null)
+      }
+    }
+    void load()
+    const timer = setInterval(() => void load(), MAX_PAIN_REFRESH_MS)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [index, expiry, optionExchange])
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -200,6 +233,7 @@ export function PremiumTicker({ index, expiry, chain }: Props) {
         value={shown.atm ? String(shown.atm) : '--'}
         stale={spotStale || optionsStale}
       />
+      <Figure label="Max Pain" value={maxPain === null ? '--' : String(maxPain)} />
       <div data-direction={direction ?? 'none'}>
         <Figure label="Straddle Price" value={fmt(straddle)} tone={tone} stale={optionsStale} />
       </div>

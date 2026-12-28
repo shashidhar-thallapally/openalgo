@@ -77,6 +77,61 @@ describe('group changes', () => {
   })
 })
 
+describe('reloading after a new symbol list', () => {
+  const applied = (handles: PremiumPaneHandle[]) =>
+    handles.map((h) => vi.mocked(h.apply).mock.calls.length)
+  it('loads every chart again on the strikes it holds', async () => {
+    const { result, handles, pairs } = await setup()
+    act(() => result.current.reload())
+    await waitFor(() => expect(applied(handles)).toEqual([1, 1, 1, 1, 1]))
+    await waitFor(() => expect(result.current.busy).toBe(false))
+    expect(pairs.map((p) => contractParts(p.ce).strike)).toEqual([
+      82800, 83000, 83200, 83500, 83700,
+    ])
+  })
+  it('waits for a change under way instead of being dropped', async () => {
+    const { result, handles } = await setup()
+    let finish = (_ok: boolean) => {}
+    vi.mocked(handles[0].apply).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve
+        })
+    )
+    act(() => void result.current.shift(100))
+    await waitFor(() => expect(applied(handles)).toEqual([1, 1, 1, 1, 1]))
+    act(() => result.current.reload())
+    expect(applied(handles)).toEqual([1, 1, 1, 1, 1])
+    await act(async () => finish(true))
+    await waitFor(() => expect(applied(handles)).toEqual([2, 2, 2, 2, 2]))
+  })
+  it('opens a workspace whose first attempt was refused', async () => {
+    vi.mocked(optionChainApi.getExpiries).mockResolvedValueOnce({
+      status: 'error',
+      message: 'No expiries found',
+      data: [],
+    })
+    const pair = makePremiumPair('SENSEX', '10DEC99', 83200)
+    const handle: PremiumPaneHandle = {
+      pair: () => pair,
+      pinned: () => false,
+      validate: vi.fn(async () => {}),
+      apply: vi.fn(async () => true),
+      supports: () => true,
+      interval: () => true,
+      clear: vi.fn(),
+    }
+    const { result } = renderHook(() => usePremiumGroup('SENSEX', 1, 'test'))
+    act(() => result.current.register(0, handle))
+    await waitFor(() => expect(result.current.message).toBe('No expiries found'))
+    expect(handle.apply).not.toHaveBeenCalled()
+    act(() => result.current.reload())
+    await waitFor(() => expect(handle.apply).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(result.current.message).toBe(''))
+    expect(result.current.expiry).toBe('10DEC99')
+  })
+})
+
 describe('opening a workspace', () => {
   async function open(saved: Array<PremiumPair | null>, pinned: number[] = []) {
     const pairs = [...saved]

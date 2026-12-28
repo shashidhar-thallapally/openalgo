@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { OptionChainResponse } from '@/types/option-chain'
 import { PremiumTicker } from './PremiumTicker'
 
+const getMaxPain = vi.hoisted(() => vi.fn())
+vi.mock('@/api/oi-tracker', () => ({ oiTrackerApi: { getMaxPain } }))
+
 const feed = vi.hoisted(() => ({
   ticks: new Map<string, number>(),
   requested: [] as string[],
@@ -48,9 +51,38 @@ describe('PremiumTicker', () => {
     feed.ticks = new Map()
     feed.source = 'websocket'
     feed.at = undefined
+    getMaxPain.mockReset().mockResolvedValue({
+      status: 'success',
+      max_pain_strike: 25650,
+      pain_data: [{ strike: 25650, total_pain: 1200 }],
+    })
     vi.useFakeTimers()
   })
   afterEach(() => vi.useRealTimers())
+  it('shows the max pain strike the Max Pain page reports', async () => {
+    vi.useRealTimers()
+    render(ui())
+    expect(await screen.findByText('25650')).toBeInTheDocument()
+  })
+  it('shows no max pain when the broker sent no open interest', async () => {
+    getMaxPain.mockResolvedValue({
+      status: 'success',
+      max_pain_strike: 24000,
+      pain_data: [{ strike: 24000, total_pain: 0 }],
+    })
+    render(ui())
+    await act(async () => {})
+    expect(getMaxPain).toHaveBeenCalledTimes(1)
+    expect(figure('Max Pain').textContent).toBe('--')
+  })
+  it('shows no max pain when the read fails', async () => {
+    render(ui())
+    await act(async () => {})
+    expect(figure('Max Pain').textContent).toBe('25650')
+    getMaxPain.mockRejectedValue(new Error('refused'))
+    await act(async () => vi.advanceTimersByTime(5 * 60_000))
+    expect(figure('Max Pain').textContent).toBe('--')
+  })
   const flush = () => act(() => vi.advanceTimersByTime(300))
   it('shows spot, synthetic future, ATM strike and straddle from live ticks', () => {
     tick(25681.7, 144.85, 142.7)

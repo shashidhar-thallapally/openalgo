@@ -238,10 +238,15 @@ export function usePremiumGroup(
   }, [count])
   // biome-ignore lint/correctness/useExhaustiveDependencies: Registration revision gates one restore per mounted layout; callbacks read that render's handles.
   useEffect(() => {
-    if (!apiKey || handles.current.size < count || initialized.current) return
+    if (!apiKey || handles.current.size < count || initialized.current || lock.current) return
     initialized.current = true
     void run(restore)
-  }, [revision, apiKey, count]) // initialization reads the registered pane handles once
+  }, [revision, apiKey, count, busy]) // a restore asked for during another change starts when that ends
+  /** Opens the workspace again on the strikes it holds, after any change under way. */
+  const reload = useCallback(() => {
+    initialized.current = false
+    setRevision((n) => n + 1)
+  }, [])
 
   const shift = (amount: number) =>
     run(async () => {
@@ -296,6 +301,7 @@ export function usePremiumGroup(
     shift,
     centre,
     retry: () => run(restore),
+    reload,
     proposal,
     applyProposal: () =>
       run(async () => {

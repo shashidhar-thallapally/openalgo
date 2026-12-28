@@ -44,6 +44,13 @@ support. Individual chart timeframe controls remain independent; keyboard entry
 targets the last panel clicked. **Fit all charts** removes the minimum column width
 so five panels fit across the viewport without horizontal scrolling.
 
+The strip above the charts shows Spot, Synthetic Future, ATM Strike, **Max Pain** and
+Straddle Price for the group expiry. Max Pain is the Max Pain page's own figure, read
+every five minutes; the others follow live ticks.
+
+After a login to another broker, the charts and the strip load again by themselves once
+that broker's symbols have downloaded.
+
 Open **Combined Premium** in the navigation, or `/combined-premium`. This is an
 integrated OpenAlgo feature; `Straddle Chart/` remains the original reference
 folder. The existing `/straddle` page and ordinary Trading workspace are separate.
